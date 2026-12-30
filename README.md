@@ -1,6 +1,6 @@
 # kilo-computer-use
 
-Local desktop computer-use MCP server for Kilo (Windows), modeled on the Sky window2 / windows_desktop contract. Zero npm dependencies — a Node stdio JSON-RPC server that drives a PowerShell helper using UI Automation and SendInput.
+Local desktop computer-use MCP server for Kilo (Windows), using an observe-act-re-observe loop. Zero npm dependencies — a Node stdio JSON-RPC server that drives a PowerShell helper using UI Automation and SendInput.
 
 ## What it does
 

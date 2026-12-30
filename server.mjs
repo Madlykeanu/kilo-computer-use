@@ -1,5 +1,5 @@
 // Desktop computer-use MCP server for Kilo (zero dependencies).
-// Mirrors the Sky window2 contract: observe (list_windows /
+// Observe-act loop: observe (list_windows /
 // get_window_state -> UIA tree + screenshot), act by element_index or by
 // screen coordinates, then re-observe. Element indexes are only valid for
 // the state that produced them; re-capture after every action.
