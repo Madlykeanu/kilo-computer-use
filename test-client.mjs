@@ -68,6 +68,21 @@ if (windowId) {
 
   const act = await request("tools/call", { name: "activate_window", arguments: { window_id: windowId } });
   console.log("activate_window ->", act.result.content[0].text);
+
+  // User-input detection: first call establishes / reads the baseline, the
+  // second should report whether anything moved since.
+  const inp1 = await request("tools/call", { name: "input_state", arguments: {} });
+  console.log("input_state (1) ->", inp1.result.content[0].text);
+  const inp2 = await request("tools/call", { name: "input_state", arguments: {} });
+  console.log("input_state (2) ->", inp2.result.content[0].text);
+
+  // Overlay: show spawns the banner process and returns immediately;
+  // hide signals it to exit.
+  const ov = await request("tools/call", { name: "show_overlay", arguments: {} });
+  console.log("show_overlay ->", ov.result.content[0].text);
+  await sleep(500);
+  const ov2 = await request("tools/call", { name: "hide_overlay", arguments: {} });
+  console.log("hide_overlay ->", ov2.result.content[0].text);
 }
 console.log("DONE");
 child.kill();

@@ -12,6 +12,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Write-Result($obj) {
+  # Record the post-action input tick as the new baseline, so the next
+  # invocation can tell whether the user interacted in between. Our own
+  # synthetic input advances the tick too, but it is captured here AFTER
+  # the action, so the next call only fires when the tick moved again.
+  try { Save-InputBaseline } catch {}
+  if ($script:UserInputDetected) {
+    $obj['userInputDetected'] = $true
+    try { $obj['inputIdleMs'] = [WinInput]::InputIdleMs() } catch {}
+  }
   $json = $obj | ConvertTo-Json -Depth 6 -Compress
   # No BOM: the Node server parses this file and a BOM breaks JSON.parse.
   [System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -36,6 +45,10 @@ public static class WinInput {
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 
   const uint MOVE = 0x0001, LEFTDOWN = 0x0002, LEFTUP = 0x0004,
              RIGHTDOWN = 0x0008, RIGHTUP = 0x0010, MIDDLEDOWN = 0x0020,
@@ -58,9 +71,40 @@ public static class WinInput {
   // mouse_event ABSOLUTE which normalizes against the primary monitor.
   static void MoveToAbsolute(int vx, int vy) { SetCursorPos(vx, vy); }
   public static bool EscapePressed() { return (GetAsyncKeyState(27) & 0x8000) != 0; }
+  // Tick count (ms, wraps like Environment.TickCount) of the most recent
+  // physical input. The server compares this against a baseline file: if it
+  // changed since the previous helper invocation, the user interacted with
+  // the desktop between calls and the model must re-observe before acting.
+  public static uint LastInputTick() {
+    LASTINPUTINFO info = new LASTINPUTINFO();
+    info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+    if (GetLastInputInfo(ref info)) return info.dwTime;
+    return 0;
+  }
+  public static int InputIdleMs() {
+    LASTINPUTINFO info = new LASTINPUTINFO();
+    info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+    if (!GetLastInputInfo(ref info)) return -1;
+    return (int)((uint)Environment.TickCount - info.dwTime);
+  }
+  // WS_EX_TRANSPARENT (0x20) + WS_EX_NOACTIVATE (0x08000000): the overlay
+  // never takes focus and clicks pass through to the app underneath.
+  public static void MakeClickThrough(IntPtr hWnd) {
+    int style = GetWindowLong(hWnd, -20); // GWL_EXSTYLE
+    SetWindowLong(hWnd, -20, style | 0x20 | 0x08000000);
+  }
   public static string CursorPos() { POINT pt; GetCursorPos(out pt); return pt.X + "," + pt.Y; }
 
-  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public MOUSEINPUT mi; public KEYBDINPUT ki; public HARDWAREINPUT hi; }
+  // INPUT is a union in Win32: type (4 bytes) + 4 bytes padding, then the
+  // union member at offset 8. Explicit layout keeps Marshal.SizeOf at 40
+  // (the real INPUT size on x64) so SendInput accepts cbSize; the old
+  // sequential form sized to 60 and SendInput returned 0, sending nothing.
+  [StructLayout(LayoutKind.Explicit)] struct INPUT {
+    [FieldOffset(0)] public uint type;
+    [FieldOffset(8)] public MOUSEINPUT mi;
+    [FieldOffset(8)] public KEYBDINPUT ki;
+    [FieldOffset(8)] public HARDWAREINPUT hi;
+  }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData; public uint flags; public uint buttonState; public uint time; public IntPtr extraInfo; }
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr extraInfo; }
   [StructLayout(LayoutKind.Sequential)] struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
@@ -114,6 +158,37 @@ public static class WinInput {
   } else {
     $p = $ParamsJson | ConvertFrom-Json
   }
+  # User-input detection across helper invocations. The helper is spawned
+  # fresh per tool call, so the last-seen input tick is kept in a baseline
+  # file in TEMP. If the current tick differs from the stored one, the user
+  # pressed a key or moved/clicked with the mouse since the previous call
+  # (synthetic input from the previous action is already in the baseline,
+  # because Write-Result refreshes it after every action).
+  $script:UserInputDetected = $false
+  $script:InputBaselineFile = [System.IO.Path]::Combine($env:TEMP, "cu-input-baseline.json")
+  function Get-InputBaseline {
+    try {
+      if (Test-Path $script:InputBaselineFile) {
+        $parsed = Get-Content $script:InputBaselineFile -Raw | ConvertFrom-Json
+        if ($parsed.tick) { return [uint32]$parsed.tick }
+      }
+    } catch {}
+    return $null
+  }
+  function Save-InputBaseline {
+    try {
+      $tick = [WinInput]::LastInputTick()
+      [System.IO.File]::WriteAllText($script:InputBaselineFile,
+        ('{"tick":' + $tick + '}'), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+  }
+  function Test-UserInputSinceLastCall {
+    $prev = Get-InputBaseline
+    if ($null -eq $prev) { return $false }
+    return ([WinInput]::LastInputTick() -ne $prev)
+  }
+  $script:UserInputDetected = Test-UserInputSinceLastCall
+
   $root = [System.Windows.Automation.AutomationElement]::RootElement
 
   function Get-TopWindows {
@@ -159,9 +234,56 @@ public static class WinInput {
     $bmp.Dispose()
     return @{ width = $vs.Width; height = $vs.Height; originX = $vs.X; originY = $vs.Y }
   }
+  function Save-WindowScreenshot($path, $window) {
+    # Bounded screenshot: crop only the target window's bounding rectangle.
+    # Origin is the window's top-left in virtual-screen pixels, so callers
+    # convert window-relative points by adding originX/originY. This stays
+    # valid across multi-display layouts because the window bounds are
+    # already in virtual-screen coordinates.
+    $r = $window.Current.BoundingRectangle
+    # UIA reports Empty bounds as Infinity for minimized / not-yet-laid-out
+    # windows; guard before [int] conversion (which throws on Infinity).
+    if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or
+        [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y)) { return $null }
+    if ($r.Width -le 0 -or $r.Height -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap([int]$r.Width, [int]$r.Height)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    # BoundingRectangle.Location/Size are System.Windows types, not
+    # System.Drawing types - convert explicitly or CopyFromScreen throws.
+    $src = New-Object System.Drawing.Point([int]$r.X, [int]$r.Y)
+    $sz = New-Object System.Drawing.Size([int]$r.Width, [int]$r.Height)
+    $gfx.CopyFromScreen($src, [System.Drawing.Point]::Empty, $sz,
+      [System.Drawing.CopyPixelOperation]::SourceCopy)
+    $gfx.Dispose()
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    return @{ width = [int]$r.Width; height = [int]$r.Height; originX = [int]$r.X; originY = [int]$r.Y }
+  }
+  function Window-Bounds($window) {
+    $r = $window.Current.BoundingRectangle
+    # Empty bounds come back as Infinity (UIA formats them as "Empty"); do
+    # not try [int] on Infinity, it throws. Return $null so the caller can
+    # still report the tree instead of erroring on a minimized window.
+    if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or
+        [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y)) { return $null }
+    return @{ x = [int]$r.X; y = [int]$r.Y; width = [int]$r.Width; height = [int]$r.Height }
+  }
+  function Activate-Window($window) {
+    # Input methods activate their target window automatically, so callers
+    # never depend on whatever happened to be foreground.
+    if (-not $window) { return }
+    $h = $window.Current.NativeWindowHandle
+    if ($h -and $h -ne 0) { [WinInput]::Activate([IntPtr]$h) }
+  }
+  function Activate-ById($window_id) {
+    $window = Get-WindowById $window_id
+    if (-not $window) { throw "window not found (window_id=$window_id) - refresh state first" }
+    Activate-Window $window
+    return $window
+  }
   function Check-Escape {
     if ([WinInput]::EscapePressed()) {
-      throw "Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
+      throw "Kilo Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
     }
   }
   function Has-Pattern($el, $pattern) {
@@ -198,7 +320,7 @@ public static class WinInput {
       if (-not $window) { throw "window not found (window_id=$($p.window_id)) - call list_windows first" }
       $procName = "unknown"
       try { $procName = [System.Diagnostics.Process]::GetProcessById($window.Current.ProcessId).ProcessName } catch {}
-      Write-Result @{ ok = $true; window = @{ id = (Window-Id $window); app = $procName; title = $window.Current.Name } }
+      Write-Result @{ ok = $true; window = @{ id = (Window-Id $window); app = $procName; title = $window.Current.Name; bounds = (Window-Bounds $window) } }
     }
     "get_window_state" {
       Check-Escape
@@ -209,8 +331,9 @@ public static class WinInput {
       $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition)
       $lines = @(); $elements = @()
-      $count = [Math]::Min($all.Count, 400)
-      for ($i = 0; $i -lt $count; $i++) {
+      # No truncation: the full descendant list is needed when the target
+      # element (e.g. a message input) sits deep in the tree.
+      for ($i = 0; $i -lt $all.Count; $i++) {
         $e = $all[$i]
         $inv = Has-Pattern $e ([System.Windows.Automation.InvokePattern]::Pattern)
         $val = Has-Pattern $e ([System.Windows.Automation.ValuePattern]::Pattern)
@@ -220,13 +343,13 @@ public static class WinInput {
                         class = $e.Current.ClassName; bounds = "$($e.Current.BoundingRectangle)"; invoke = $inv; value = $val }
       }
       $shot = $null
-      if ($p.include_screenshot -and $ShotFile) { $shot = Save-Screenshot $ShotFile }
+      if ($p.include_screenshot -and $ShotFile) { $shot = Save-WindowScreenshot $ShotFile $window }
       $focused = $null
       try { $f = [System.Windows.Automation.AutomationElement]::FocusedElement
             $focused = "$($f.Current.ControlType.ProgrammaticName) '$($f.Current.Name)'" } catch {}
       Write-Result @{ ok = $true
-        window = @{ id = (Window-Id $window); name = $window.Current.Name; class = $window.Current.ClassName }
-        element_count = $all.Count; truncated = ($all.Count -gt 400)
+        window = @{ id = (Window-Id $window); name = $window.Current.Name; class = $window.Current.ClassName; bounds = (Window-Bounds $window) }
+        element_count = $all.Count; truncated = $false
         tree = ($lines -join "`n"); elements = $elements
         focused_element = $focused
         screenshot = $shot }
@@ -239,16 +362,19 @@ public static class WinInput {
     }
     "move" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       [WinInput]::MoveTo([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
     "mouse_down" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       [WinInput]::MouseDown([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
     "mouse_up" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       [WinInput]::MouseUp([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
@@ -259,6 +385,7 @@ public static class WinInput {
     }
     "key_down" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
       $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
                   "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
@@ -272,6 +399,7 @@ public static class WinInput {
       Write-Result @{ ok = $true; key = $p.key; held = $true }
     }
     "key_up" {
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
       $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
                   "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
@@ -288,6 +416,7 @@ public static class WinInput {
       Check-Escape
       $window = Get-WindowById $p.window_id
       if (-not $window) { throw "window not found (window_id=$($p.window_id)) - refresh state first" }
+      Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       $act = "$($p.action)"
       $done = $false
@@ -321,6 +450,7 @@ public static class WinInput {
       Check-Escape
       $window = Get-WindowById $p.window_id
       if (-not $window) { throw "window not found (window_id=$($p.window_id))" }
+      Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       $method = $null
       if (Has-Pattern $el ([System.Windows.Automation.TextPattern]::Pattern)) {
@@ -341,6 +471,7 @@ public static class WinInput {
     }
     "paste" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       $prev = $null; $had = $false
       try { $prev = [System.Windows.Forms.Clipboard]::GetText(); $had = $true } catch {}
       try {
@@ -376,18 +507,36 @@ public static class WinInput {
       if ($null -ne $p.element_index) {
         $window = Get-WindowById $p.window_id
         if (-not $window) { throw "window not found (window_id=$($p.window_id)) - refresh state first" }
+        Activate-Window $window
         $el = Get-ElementAt $window $p.element_index
         if (Has-Pattern $el ([System.Windows.Automation.InvokePattern]::Pattern)) {
           ([System.Windows.Automation.InvokePattern]$el.GetCurrentPattern(
             [System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
           Write-Result @{ ok = $true; method = "invoke"; element_index = $p.element_index }
+        } elseif ($el.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit') {
+          # Element-first: focus the editable element directly instead of
+          # falling back to a coordinate click. Subsequent type_text /
+          # press_key then go to this focused control.
+          try {
+            $el.SetFocus()
+            Write-Result @{ ok = $true; method = "focus"; element_index = $p.element_index }
+          } catch {
+            $r = $el.Current.BoundingRectangle
+            $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
+            [WinInput]::Click($cx, $cy, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
+              $(if ($p.click_count) { $p.click_count } else { 1 }))
+            Write-Result @{ ok = $true; method = "coordinate"; element_index = $p.element_index; x = $cx; y = $cy; cursor = [WinInput]::CursorPos() }
+          }
         } else {
           $r = $el.Current.BoundingRectangle
           $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
-          $sx = $cx - [WinInput]::VirtualX(); $sy = $cy - [WinInput]::VirtualY()
-          [WinInput]::Click($sx, $sy, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
+          # UIA BoundingRectangle is already in virtual-screen coordinates and
+          # WinInput.Click uses SetCursorPos (virtual pixels), so do NOT
+          # subtract VirtualX/Y here - that pushed the click off-screen for
+          # elements whose document-coordinate bounds exceed the window.
+          [WinInput]::Click($cx, $cy, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
             $(if ($p.click_count) { $p.click_count } else { 1 }))
-          Write-Result @{ ok = $true; method = "coordinate"; element_index = $p.element_index; x = $sx; y = $sy; cursor = [WinInput]::CursorPos() }
+          Write-Result @{ ok = $true; method = "coordinate"; element_index = $p.element_index; x = $cx; y = $cy; cursor = [WinInput]::CursorPos() }
         }
       } else {
         Check-Escape
@@ -399,6 +548,7 @@ public static class WinInput {
     }
     "press_key" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
       $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
                   "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
@@ -415,6 +565,7 @@ public static class WinInput {
     }
     "type_text" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       if (-not $p.text) { throw "type_text needs text" }
       [WinInput]::TypeUnicode([string]$p.text)
       Write-Result @{ ok = $true; chars = $p.text.Length }
@@ -422,6 +573,7 @@ public static class WinInput {
     "set_value" {
       $window = Get-WindowById $p.window_id
       if (-not $window) { throw "window not found (window_id=$($p.window_id))" }
+      Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       if (-not (Has-Pattern $el ([System.Windows.Automation.ValuePattern]::Pattern))) {
         throw "element $($p.element_index) has no ValuePattern"
@@ -432,6 +584,7 @@ public static class WinInput {
     }
     "scroll" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       if ($null -eq $p.x -or $null -eq $p.y) { throw "scroll needs x and y" }
       if ($p.scrollY) { [WinInput]::Wheel([int]$p.x, [int]$p.y, [int]$p.scrollY) }
       if ($p.scrollX) { [WinInput]::WheelH([int]$p.x, [int]$p.y, [int]$p.scrollX) }
@@ -439,6 +592,7 @@ public static class WinInput {
     }
     "drag" {
       Check-Escape
+      if ($p.window_id) { $null = Activate-ById $p.window_id }
       [WinInput]::Drag([int]$p.from_x, [int]$p.from_y, [int]$p.to_x, [int]$p.to_y)
       Write-Result @{ ok = $true; from_x = $p.from_x; from_y = $p.from_y; to_x = $p.to_x; to_y = $p.to_y; cursor = [WinInput]::CursorPos() }
     }
@@ -447,6 +601,60 @@ public static class WinInput {
       $proc = Start-Process -FilePath ([string]$p.app) -PassThru
       Start-Sleep -Milliseconds 300
       Write-Result @{ ok = $true; app = $p.app; pid = $proc.Id }
+    }
+    "input_state" {
+      # Report whether the user interacted since the previous helper call.
+      # $script:UserInputDetected was sampled before this action ran; the
+      # server surfaces it as a notice so the model re-observes instead of
+      # acting on a stale view of the desktop.
+      Write-Result @{ ok = $true; userInputDetected = $script:UserInputDetected;
+        inputIdleMs = [WinInput]::InputIdleMs(); inputTick = [WinInput]::LastInputTick() }
+    }
+    "overlay" {
+      # Blue vignette + banner: a topmost, borderless, click-through form
+      # covering the virtual screen. A 4px blue frame is drawn on the form
+      # and a blue banner across the top reads "Kilo is using your
+      # computer - press Esc to stop". The form never takes focus
+      # (WS_EX_NOACTIVATE) and mouse input passes through it
+      # (WS_EX_TRANSPARENT). This action runs in its own process (spawned
+      # by the server, not via runHelper) and waits until the physical
+      # Escape key is pressed or the stop file appears; it then returns.
+      $stopFile = $p.stop_file
+      $blue = [System.Drawing.Color]::FromArgb(0, 120, 215)
+      $form = New-Object System.Windows.Forms.Form
+      $form.FormBorderStyle = 'None'
+      $form.ShowInTaskbar = $false
+      $form.ControlBox = $false
+      $form.TopMost = $true
+      $form.StartPosition = 'Manual'
+      $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $form.Location = $vs.Location
+      $form.Size = $vs.Size
+      $banner = New-Object System.Windows.Forms.Panel
+      $banner.Dock = 'Top'
+      $banner.Height = 36
+      $banner.BackColor = $blue
+      $label = New-Object System.Windows.Forms.Label
+      $label.Dock = 'Fill'
+      $label.Text = 'Kilo is using your computer - press Esc to stop'
+      $label.ForeColor = [System.Drawing.Color]::White
+      $label.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
+      $label.TextAlign = 'MiddleCenter'
+      $banner.Controls.Add($label)
+      $form.Controls.Add($banner)
+      $form.add_Paint({ param($sender, $e)
+        $pen = New-Object System.Drawing.Pen($blue, 4)
+        $e.Graphics.DrawRectangle($pen, 0, 0, $form.ClientSize.Width - 1, $form.ClientSize.Height - 1)
+      })
+      $form.Show()
+      try { [WinInput]::MakeClickThrough($form.Handle) } catch {}
+      while (-not ([WinInput]::EscapePressed()) -and -not ($stopFile -and (Test-Path $stopFile))) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 100
+      }
+      $form.Close()
+      $form.Dispose()
+      Write-Result @{ ok = $true; stopped_by_escape = [WinInput]::EscapePressed() }
     }
     default {
       Write-Result @{ error = "unknown action '$Action'" }
