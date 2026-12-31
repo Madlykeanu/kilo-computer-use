@@ -527,14 +527,14 @@ const TOOLS = [
   },
   {
     name: "select_text",
-    description: "Select text in an indexed editable element from the latest get_window_state (via TextPattern when available, otherwise focus + Ctrl+A).",
+    description: "Select text in an indexed editable element from the latest get_window_state. Uses TextPattern to select all text, or the span bounded by prefix/suffix, and falls back to focus + Ctrl+A when TextPattern is unavailable or the bounds do not match.",
     inputSchema: {
       type: "object",
       properties: {
         window_id: { type: "string", description: "Window id from the latest get_window_state." },
         element_index: { type: "integer", description: "Element index from the latest get_window_state tree." },
-        prefix: { type: "string", description: "Optional text immediately before the target text (currently selects all)." },
-        suffix: { type: "string", description: "Optional text immediately after the target text (currently selects all)." }
+        prefix: { type: "string", description: "Optional text immediately before the target span. With suffix, selects text between them; alone selects text after it to the end." },
+        suffix: { type: "string", description: "Optional text immediately after the target span. With prefix, selects text between them; alone selects text from the start up to it." }
       },
       required: ["window_id", "element_index"], additionalProperties: false
     }
@@ -714,7 +714,7 @@ async function handleTool(name, args) {
     case "select_text": {
       const r = await runHelper("select_text", { window_id: a.window_id, element_index: a.element_index, prefix: a.prefix, suffix: a.suffix });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Selected text in element ${a.element_index} via ${r.method}.`) };
+      return { content: textContent(`Selected text in element ${a.element_index} via ${r.method}${r.branch ? ` (${r.branch})` : ""}.`) };
     }
     case "paste": {
       if (typeof a.text !== "string") return { content: textContent("Error: text is required"), isError: true };

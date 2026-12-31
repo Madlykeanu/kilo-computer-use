@@ -32,19 +32,22 @@ Clone this repo anywhere, e.g. `C:\Users\<you>\computer-use`, then register it a
 }
 ```
 
-Restart Kilo (or toggle the server via `/mcps`) so it loads. The server spawns `helper.ps1` once per tool call; params are passed through a file because PowerShell drops embedded double quotes from string arguments.
+Restart Kilo (or toggle the server via `/mcps`) so it loads. The server keeps one persistent `helper.ps1` session over JSON-lines stdio; params are passed through a file because PowerShell drops embedded double quotes from string arguments.
 
-## Tools (24)
+## Tools (31)
 
-`list_windows`, `get_window_state`, `activate_window`, `click`, `press_key`, `type_text`, `set_value`, `scroll`, `drag`, `launch_app`, `get_screenshot`, `list_apps`, `get_window`, `move`, `move_relative`, `key_down`, `key_up`, `perform_secondary_action`, `select_text`, `paste`, `clipboard_read`, `clipboard_write`, `clipboard_release`, `drag_handle`.
+`list_windows`, `get_window_state`, `activate_window`, `click`, `click_element`, `scroll_element`, `press_key`, `type_text`, `set_value`, `scroll`, `drag`, `launch_app`, `get_screenshot`, `list_apps`, `get_window`, `move`, `move_relative`, `key_down`, `key_up`, `perform_secondary_action`, `select_text`, `paste`, `clipboard_read`, `clipboard_write`, `clipboard_release`, `drag_handle`, `show_overlay`, `hide_overlay`, `input_state`, `diagnostic_state`, `close`.
 
 ## Tests
 
 ```powershell
-node test-client.mjs    # MCP handshake, tools/list, observe, screenshot, activate
-node test-actions.mjs   # click by element_index, then re-observe
-node test-multi.mjs     # multi-display: virtual screenshot, second-monitor move/click/scroll/drag_handle, clipboard, secondary actions
-node test-vlm.mjs       # screenshot -> local VLM (optional; needs a local model server, e.g. LM Studio)
+node test-client.mjs       # MCP handshake, tools/list, observe, screenshot, activate, input_state, overlay
+node test-actions.mjs      # click by element_index, then re-observe
+node test-multi.mjs        # multi-display: virtual screenshot, second-monitor move/click/scroll/drag_handle, clipboard, secondary actions
+node test-select-text.mjs  # live Notepad selection: TextPattern ranges, fallback modes, clipboard verification
+node test-paste.mjs        # live Notepad paste: multiline/unicode text, clipboard restore, activation from background
+node test-edge-cases.mjs   # already-foreground activation, minimized recovery, maximize/restore bounds, owned modal dialog
+node test-vlm.mjs          # screenshot -> local VLM (optional; needs a local model server, e.g. LM Studio)
 ```
 
 `test-vlm.mjs` is optional and talks to a local model server (LM Studio at `http://localhost:1234/v1`) — point it at your own model if you want a vision loop; the server itself has no model dependency.
@@ -58,5 +61,5 @@ node test-vlm.mjs       # screenshot -> local VLM (optional; needs a local model
 ## Notes / known gaps
 
 - Screenshots use `CopyFromScreen` (not Windows.Graphics.Capture), so secure-desktop / RDP content is not captured.
-- `select_text` accepts `prefix`/`suffix` for API parity but currently selects all text.
-- `paste` is implemented but not yet exercised by a test.
+- Owned modal dialogs appear as a `ControlType.Window` descendant in the owner's UIA tree rather than a separate `list_windows` entry; target the owner window and its child indexes.
+- Input to higher-integrity/elevated windows is subject to Windows UIPI and may be ignored; run the target app at the same (non-elevated) integrity level.

@@ -299,6 +299,7 @@ public static class WinInput {
     return tgtPid != 0 && tgtPid == focusPid;
   }
   public static bool Activate(IntPtr hWnd) {
+    if (ForegroundMatchesTarget(hWnd) && !IsIconic(hWnd)) return true;
     IntPtr fg = GetForegroundWindow();
     uint fgPid, tgtPid;
     uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out fgPid);
@@ -1104,37 +1105,122 @@ public static class KiloOverlay {
       $window = Get-CapturedWindow $p.window_id
       Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
+      $prefix = if ($null -ne $p.prefix) { [string]$p.prefix } else { "" }
+      $suffix = if ($null -ne $p.suffix) { [string]$p.suffix } else { "" }
+      $hasPrefix = -not [string]::IsNullOrEmpty($prefix)
+      $hasSuffix = -not [string]::IsNullOrEmpty($suffix)
       $method = $null
+      $branch = $null
+      $fallbackReason = "textpattern-unavailable"
       if (Has-Pattern $el ([System.Windows.Automation.TextPattern]::Pattern)) {
         try {
           $tp = [System.Windows.Automation.TextPattern]$el.GetCurrentPattern(
             [System.Windows.Automation.TextPattern]::Pattern)
           $doc = $tp.DocumentRange
-          if ($doc) { $doc.Select(); $method = "textpattern" }
-        } catch {}
+          if ($doc) {
+            if (-not $hasPrefix -and -not $hasSuffix) {
+              $doc.Select()
+              $method = "textpattern"
+              $branch = "all"
+            } else {
+              $text = [string]$doc.GetText(-1)
+              $start = 0
+              $end = $text.Length
+              $matched = $true
+              if ($hasPrefix) {
+                $pi = $text.IndexOf($prefix, [System.StringComparison]::Ordinal)
+                if ($pi -lt 0) { $matched = $false }
+                else { $start = $pi + $prefix.Length }
+              }
+              if ($matched -and $hasSuffix) {
+                if ($hasPrefix) { $si = $text.IndexOf($suffix, $start, [System.StringComparison]::Ordinal) }
+                else { $si = $text.IndexOf($suffix, [System.StringComparison]::Ordinal) }
+                if ($si -lt 0) { $matched = $false }
+                else { $end = $si }
+              }
+              if (-not $matched) {
+                $fallbackReason = "no-match"
+              } else {
+                $range = $doc.Clone()
+                if ($start -gt 0) {
+                  $movedStart = $range.MoveEndpointByUnit(
+                    [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start,
+                    [System.Windows.Automation.Text.TextUnit]::Character, $start)
+                  if ($movedStart -ne $start) { $matched = $false }
+                }
+                $tail = $text.Length - $end
+                if ($matched -and $tail -gt 0) {
+                  $movedEnd = $range.MoveEndpointByUnit(
+                    [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End,
+                    [System.Windows.Automation.Text.TextUnit]::Character, -$tail)
+                  if ($movedEnd -ne -$tail) { $matched = $false }
+                }
+                $expected = $text.Substring($start, $end - $start)
+                if ($matched -and $range.GetText(-1) -cne $expected) { $matched = $false }
+                if ($matched) {
+                  $range.Select()
+                  $method = "textpattern"
+                  if ($hasPrefix -and $hasSuffix) { $branch = "between-prefix-suffix" }
+                  elseif ($hasPrefix) { $branch = "after-prefix" }
+                  else { $branch = "before-suffix" }
+                } else {
+                  $fallbackReason = "no-match"
+                }
+              }
+            }
+          }
+        } catch {
+          $fallbackReason = "textpattern-error"
+        }
       }
       if (-not $method) {
         # Fallback: focus the element (may fail), then Ctrl+A to select all.
         try { $el.SetFocus() } catch {}
         [WinInput]::Key(17, $false); [WinInput]::Key(65, $false); [WinInput]::Key(65, $true); [WinInput]::Key(17, $true)
         $method = "ctrl-a"
+        $branch = $fallbackReason
       }
-      Write-Result @{ ok = $true; element_index = $p.element_index; method = $method }
+      Write-Result @{ ok = $true; element_index = $p.element_index; method = $method; branch = $branch }
     }
     "paste" {
       Guard-Input $p.window_id
       if ($p.window_id) { $null = Activate-ById $p.window_id }
       $prev = $null; $had = $false
-      try { $prev = [System.Windows.Forms.Clipboard]::GetText(); $had = $true } catch {}
+      for ($i = 0; $i -lt 10 -and -not $had; $i++) {
+        try { $prev = [System.Windows.Forms.Clipboard]::GetText(); $had = $true } catch {}
+        if (-not $had) { Start-Sleep -Milliseconds 25 }
+      }
+      if (-not $had) { throw "could not read previous clipboard before paste" }
+      $restored = $false; $restoreErr = $null
       try {
         $pasteText = [string]$p.text
-        [System.Windows.Forms.Clipboard]::SetText($pasteText)
-        $actual = [System.Windows.Forms.Clipboard]::GetText()
-        if ([string]$actual -cne $pasteText) { throw "verify clipboard text before paste" }
+        $setOk = $false
+        for ($i = 0; $i -lt 10 -and -not $setOk; $i++) {
+          try {
+            [System.Windows.Forms.Clipboard]::SetText($pasteText)
+            if ([string][System.Windows.Forms.Clipboard]::GetText() -ceq $pasteText) { $setOk = $true }
+          } catch {}
+          if (-not $setOk) { Start-Sleep -Milliseconds 25 }
+        }
+        if (-not $setOk) { throw "could not set and verify clipboard text before paste" }
         [WinInput]::Key(17, $false); [WinInput]::Key(86, $false); [WinInput]::Key(86, $true); [WinInput]::Key(17, $true)
         Start-Sleep -Milliseconds 150
       } finally {
-        try { if ($had) { [System.Windows.Forms.Clipboard]::SetText($prev) } else { [System.Windows.Forms.Clipboard]::Clear() } } catch {}
+        for ($i = 0; $i -lt 20 -and -not $restored; $i++) {
+          try {
+            if ($had) {
+              [System.Windows.Forms.Clipboard]::SetText([string]$prev)
+              if ([string][System.Windows.Forms.Clipboard]::GetText() -ceq [string]$prev) { $restored = $true }
+            } else {
+              [System.Windows.Forms.Clipboard]::Clear()
+              if ([string][System.Windows.Forms.Clipboard]::GetText() -eq "") { $restored = $true }
+            }
+          } catch { $restoreErr = $_.Exception.Message }
+          if (-not $restored) { Start-Sleep -Milliseconds 25 }
+        }
+      }
+      if (-not $restored) {
+        throw ("previous clipboard could not be restored after paste" + $(if ($restoreErr) { ": $restoreErr" } else { "" }))
       }
       Write-Result @{ ok = $true; restored_clipboard = $true }
     }
