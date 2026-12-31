@@ -76,8 +76,8 @@ if (windowId) {
   const inp2 = await request("tools/call", { name: "input_state", arguments: {} });
   console.log("input_state (2) ->", inp2.result.content[0].text);
 
-  // Overlay: show spawns the banner process and returns immediately;
-  // hide signals it to exit.
+  // Overlay: list_windows already auto-showed it; show_overlay switches to
+  // manual mode (no idle auto-hide) and hide_overlay hides it synchronously.
   const ov = await request("tools/call", { name: "show_overlay", arguments: {} });
   console.log("show_overlay ->", ov.result.content[0].text);
   await sleep(500);

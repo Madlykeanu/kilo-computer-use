@@ -9,6 +9,7 @@ Local desktop computer-use MCP server for Kilo (Windows), using an observe-act-r
 - **Act by coordinate**: `click`, `scroll`, `drag`, `move`, `move_relative`, `drag_handle` — screenshot-relative pixels, gated on the latest `screenshotId`. The helper uses `SetCursorPos` in virtual-screen pixels, so negative-origin monitors work.
 - **Keyboard / clipboard**: `press_key`, `key_down`, `key_up`, `type_text`, `paste` (restores the previous clipboard), `clipboard_read`, `clipboard_write`, `clipboard_release`.
 - **Safety**: the helper checks for a physical Escape press before every action and returns a stop message.
+- **Overlay** — Each monitor gets a click-through blue frame and a banner reading "Kilo is using your computer" and "Esc to cancel". Windows clips out the center before showing the frame. It appears automatically during computer use and hides after 12 s idle (override with `KILO_CU_OVERLAY_IDLE_MS`). `show_overlay` keeps it visible until `hide_overlay`, a physical Escape, or shutdown.
 
 Element indexes are only valid for the state that produced them — re-capture `get_window_state` after every action.
 
@@ -47,6 +48,9 @@ node test-multi.mjs        # multi-display: virtual screenshot, second-monitor m
 node test-select-text.mjs  # live Notepad selection: TextPattern ranges, fallback modes, clipboard verification
 node test-paste.mjs        # live Notepad paste: multiline/unicode text, clipboard restore, activation from background
 node test-edge-cases.mjs   # already-foreground activation, minimized recovery, maximize/restore bounds, owned modal dialog
+node test-overlay-auto.mjs # auto overlay show/idle-hide, manual override, list_windows filtering
+powershell.exe -NoProfile -File .\test-overlay-render.ps1 # off-screen frame and pixel checks
+powershell.exe -NoProfile -File .\test-overlay-render.ps1 -Live # also show the frames briefly and simulate the Escape latch
 node test-vlm.mjs          # screenshot -> local VLM (optional; needs a local model server, e.g. LM Studio)
 ```
 
@@ -60,6 +64,7 @@ node test-vlm.mjs          # screenshot -> local VLM (optional; needs a local mo
 
 ## Notes / known gaps
 
+- MCP has no turn-end signal, so automatic overlay hiding uses an inactivity timeout (default 12 s, `KILO_CU_OVERLAY_IDLE_MS`). The helper requests screenshot exclusion with `WDA_EXCLUDEFROMCAPTURE` on supported Windows versions. Capture behavior depends on Windows and the recording method.
 - Screenshots use `CopyFromScreen` (not Windows.Graphics.Capture), so secure-desktop / RDP content is not captured.
 - Owned modal dialogs appear as a `ControlType.Window` descendant in the owner's UIA tree rather than a separate `list_windows` entry; target the owner window and its child indexes.
 - Input to higher-integrity/elevated windows is subject to Windows UIPI and may be ignored; run the target app at the same (non-elevated) integrity level.

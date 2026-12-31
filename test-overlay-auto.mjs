@@ -1,0 +1,103 @@
+// Automatic overlay lifecycle: auto-show on activity, idle auto-hide, manual
+// show suppression of auto-hide, explicit hide, and list_windows filtering.
+import { spawn } from "node:child_process";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const IDLE = 700;
+const child = spawn("node", [join(HERE, "server.mjs")], {
+  stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, KILO_CU_OVERLAY_IDLE_MS: String(IDLE) }
+});
+
+let nextId = 1;
+const pending = new Map();
+let buf = "";
+child.stdout.on("data", (d) => {
+  buf += d.toString();
+  let idx;
+  while ((idx = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, idx); buf = buf.slice(idx + 1);
+    if (!line.trim()) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    } catch {}
+  }
+});
+function request(method, params) {
+  const id = nextId++;
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function call(name, args = {}) {
+  const res = await request("tools/call", { name, arguments: args });
+  if (!res.result) throw new Error(`${name}: no result (${JSON.stringify(res.error)})`);
+  return res.result;
+}
+async function diag() {
+  const res = await call("diagnostic_state");
+  return JSON.parse(res.content[0].text);
+}
+let failures = 0;
+function check(label, cond, detail = "") {
+  console.log(`${cond ? "PASS" : "FAIL"}: ${label}${detail ? " - " + detail : ""}`);
+  if (!cond) failures++;
+}
+
+try {
+  await request("initialize", {
+    protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test-overlay-auto", version: "1.0" }
+  });
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+  let d = await diag();
+  check("diagnostic_state does not auto-show", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+  check("idle timeout configurable", d.server.overlay.idle_ms === IDLE, `idle_ms=${d.server.overlay.idle_ms}`);
+
+  const lw = await call("list_windows");
+  const lwText = lw.content[0].text;
+  check("list_windows does not leak auto overlay", !lwText.includes("KiloComputerUseDisplayOverlay"));
+  d = await diag();
+  check("tool activity auto-shows overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
+  check("auto hide is scheduled", d.server.overlay.pending_hide === true && d.server.overlay.mode === "auto");
+
+  await sleep(IDLE + 800);
+  d = await diag();
+  check("overlay auto-hides after idle", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+  check("auto hide timer cleared", d.server.overlay.pending_hide === false);
+
+  await call("list_windows");
+  const shown = await call("show_overlay");
+  check("manual show_overlay succeeds", !shown.isError, shown.content[0].text.slice(0, 40));
+  d = await diag();
+  check("manual mode active and showing", d.server.overlay.showing === true && d.server.overlay.mode === "manual" && d.server.overlay.pending_hide === false);
+  await sleep(IDLE + 800);
+  d = await diag();
+  check("manual show suppresses auto-hide", d.helper.overlay.showing === true && d.server.overlay.showing === true);
+
+  const hidden = await call("hide_overlay");
+  check("manual hide_overlay succeeds", !hidden.isError);
+  d = await diag();
+  check("manual hide hides overlay", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+
+  await call("list_windows");
+  d = await diag();
+  check("overlay auto-shows again after manual hide", d.server.overlay.showing === true && d.server.overlay.mode === "auto");
+  await call("hide_overlay");
+  d = await diag();
+  check("explicit hide cancels pending auto overlay", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+
+  await call("close");
+  console.log(failures ? `FAILED (${failures})` : "ALL PASS");
+} catch (e) {
+  failures++;
+  console.log("ERROR:", e.message);
+} finally {
+  try { child.kill(); } catch {}
+}
+process.exit(failures ? 1 : 0);

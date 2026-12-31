@@ -4,9 +4,9 @@
 // coordinates, then re-observe. Element indexes are only valid for the
 // state that produced them; re-capture after every action. Input methods
 // activate their target window automatically, so callers never depend on
-// whatever happened to be foreground. Actions are executed by helper.ps1
-// (UI Automation + SendInput via P/Invoke), spawned once per tool call.
-// No npm packages required.
+// whatever happened to be foreground. Actions are executed by a persistent
+// helper.ps1 process (UI Automation + SendInput via P/Invoke) over
+// JSON-lines stdio. No npm packages required.
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -40,12 +40,56 @@ const dragHandles = new Map();
 // the next tool result so the model re-observes instead of acting on a
 // stale view after the user interacted with the desktop.
 let userInputNotice = null;
-// Blue vignette/banner overlay process (helper "overlay" action). It runs
-// in its own PowerShell process so the server can return immediately and
-// keep acting while the banner is visible; it exits on physical Escape or
-// when the stop file appears.
-let overlayChild = null;
-const OVERLAY_STOP_FILE = join(TMP, "cu-overlay-stop.flag");
+// Automatic overlay: show the blue frame/banner while computer-use tools are
+// active, and hide it after a short idle period. MCP has no turn-end signal,
+// so inactivity is the available proxy. Explicit show_overlay keeps the
+// overlay visible until hide_overlay or the physical Escape stop.
+const OVERLAY_IDLE_MS = (() => {
+  const n = Number(process.env.KILO_CU_OVERLAY_IDLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 12000;
+})();
+const OVERLAY_AUTO_EXEMPT = new Set(["show_overlay", "hide_overlay", "diagnostic_state", "close"]);
+let overlayAutoShown = false;
+let overlayManual = false;
+let overlayTimer = null;
+let overlayToken = 0;
+
+function clearOverlayTimer() {
+  if (overlayTimer) { clearTimeout(overlayTimer); overlayTimer = null; }
+}
+function resetOverlayState() {
+  clearOverlayTimer();
+  overlayToken++;
+  overlayAutoShown = false;
+  overlayManual = false;
+}
+async function autoShowOverlay() {
+  if (overlayManual) { clearOverlayTimer(); return; }
+  clearOverlayTimer();
+  if (overlayAutoShown) return;
+  try {
+    const r = await runHelper("show_overlay", {});
+    if (r.error) throw new Error(r.error);
+    overlayAutoShown = r.showing === true;
+  } catch (e) {
+    log("overlay auto-show failed:", e.message);
+  }
+}
+function scheduleOverlayHide() {
+  if (overlayManual || !overlayAutoShown) return;
+  clearOverlayTimer();
+  const token = ++overlayToken;
+  overlayTimer = setTimeout(async () => {
+    overlayTimer = null;
+    if (token !== overlayToken || overlayManual) return;
+    overlayAutoShown = false;
+    try {
+      const r = await request("hide_overlay", {}, 5000);
+      if (r.error) throw new Error(r.error);
+    } catch (e) { log("overlay auto-hide failed:", e.message); }
+  }, OVERLAY_IDLE_MS);
+  if (typeof overlayTimer.unref === "function") overlayTimer.unref();
+}
 
 // Persistent helper client (native transport shape): spawn once with
 // --parent-pid, JSON-lines over stdio, 10s request timeout (15s for
@@ -71,6 +115,7 @@ function writeInterruptMarker() {
 }
 
 function killHelper() {
+  resetOverlayState();
   if (helperChild) { try { helperChild.kill(); } catch {} helperChild = null; }
 }
 process.on("exit", killHelper);
@@ -103,6 +148,7 @@ function spawnHelper() {
   });
   child.on("error", (err) => {
     if (helperChild !== child) return;
+    resetOverlayState();
     log("helper error:", err.message);
     for (const [, p] of pending) { clearTimeout(p.timer); p.reject(err); }
     pending.clear();
@@ -110,6 +156,7 @@ function spawnHelper() {
   });
   child.on("exit", () => {
     if (helperChild !== child) return;
+    resetOverlayState();
     for (const [, p] of pending) { clearTimeout(p.timer); p.reject(new Error("helper exited")); }
     pending.clear();
     helperChild = null;
@@ -148,12 +195,13 @@ async function helperRequest(method, params, timeoutMs) {
 // handling the native stop side effects (interrupt marker + stopped latch).
 function escapeStop() {
   stoppedByEscape = true;
+  resetOverlayState();
   writeInterruptMarker();
   return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
 }
 // Wrap a helper result: if it carries an Escape error, stop the turn.
 function checkEscapeResult(r) {
-  if (r?.error && /physical Escape/.test(r.error)) { stoppedByEscape = true; writeInterruptMarker(); return true; }
+  if (r?.error && /physical Escape/.test(r.error)) { stoppedByEscape = true; resetOverlayState(); writeInterruptMarker(); return true; }
   return false;
 }
 
@@ -287,6 +335,7 @@ async function runHelper(action, params, needShot) {
   if (r.error) {
     if (/physical Escape/.test(r.error)) {
       stoppedByEscape = true;
+      resetOverlayState();
       writeInterruptMarker();
       throw new Error(ESCAPE_STOP_MESSAGE);
     }
@@ -584,12 +633,12 @@ const TOOLS = [
   },
   {
     name: "show_overlay",
-    description: "Show the blue vignette + banner overlay: a topmost blue frame with a banner reading 'Kilo is using your computer - press Esc to stop'. The overlay is click-through and never takes focus, so input still reaches the app. It exits when the user presses the physical Escape key or hide_overlay is called. Returns immediately; the overlay keeps running in its own process while you keep acting.",
+    description: "Show the blue frame/banner overlay ('Kilo is using your computer - press Esc to stop'). It is click-through and never takes focus. The overlay is shown automatically during computer-use tool activity and hides after an idle period; use this tool to keep it visible until hide_overlay or a physical Escape. Returns immediately; the overlay runs in the persistent helper.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {
     name: "hide_overlay",
-    description: "Hide the blue vignette/banner overlay shown by show_overlay (signals the overlay process to exit).",
+    description: "Hide the blue frame/banner overlay immediately. It will be shown again automatically on the next computer-use tool call.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {
@@ -619,6 +668,17 @@ async function handleTool(name, args) {
   // before any further helper call, as in the native client.
   turnId = randomUUID();
   if (stoppedByEscape) return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
+  const autoOverlay = !OVERLAY_AUTO_EXEMPT.has(name);
+  if (autoOverlay) await autoShowOverlay();
+  if (stoppedByEscape) return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
+  try {
+    return await handleToolInner(name, a);
+  } finally {
+    if (autoOverlay && !stoppedByEscape) scheduleOverlayHide();
+  }
+}
+
+async function handleToolInner(name, a) {
   switch (name) {
     case "list_windows": {
       const r = await runHelper("list_windows", {});
@@ -847,11 +907,18 @@ async function handleTool(name, args) {
       return { content: textContent(`Dragged (${a.from_x}, ${a.from_y}) -> (${a.to_x}, ${a.to_y}). Re-capture get_window_state to verify.`) };
     }
     case "show_overlay": {
+      clearOverlayTimer(); overlayToken++;
       const r = await runHelper("show_overlay", {});
-      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent("Overlay showing: blue frame + banner 'Kilo is using your computer' / 'Esc to cancel'. It exits when the user presses the physical Escape key or hide_overlay is called. Returns immediately; the overlay keeps running in the persistent helper while you keep acting.") };
+      if (r.error || !r.showing) {
+        resetOverlayState();
+        return { content: textContent(`Error: ${r.error || "Overlay did not appear"}`), isError: true };
+      }
+      overlayManual = true; overlayAutoShown = false;
+      return { content: textContent("Overlay showing: blue frame + banner 'Kilo is using your computer' / 'Esc to cancel'. It stays visible until hide_overlay or the physical Escape key. Returns immediately; the overlay runs in the persistent helper while you keep acting.") };
     }
     case "hide_overlay": {
+      clearOverlayTimer(); overlayToken++;
+      overlayManual = false; overlayAutoShown = false;
       const r = await runHelper("hide_overlay", {});
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent("Overlay hidden.") };
@@ -883,7 +950,13 @@ async function handleTool(name, args) {
           screenshot_cache_keys: [...screenshots.keys()],
           screenshot_cache_limit: SCREENSHOT_LIMIT,
           drag_handle_ids: [...dragHandles.keys()],
-          stopped_by_escape: stoppedByEscape
+          stopped_by_escape: stoppedByEscape,
+          overlay: {
+            showing: r.overlay?.showing === true,
+            mode: overlayManual ? "manual" : "auto",
+            idle_ms: OVERLAY_IDLE_MS,
+            pending_hide: overlayTimer !== null
+          }
         }
       };
       return { content: textContent(JSON.stringify(diag, null, 2)) };

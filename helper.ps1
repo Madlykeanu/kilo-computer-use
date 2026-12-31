@@ -70,30 +70,38 @@ public static class WinInput {
   [DllImport("user32.dll")] public static extern IntPtr TranslateMessage(ref MSG lpMsg);
   [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventHook, WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
   [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-  [DllImport("user32.dll")] public static extern bool RegisterClassW(ref WNDCLASSEXW wc);
-  [DllImport("user32.dll")] public static extern IntPtr CreateWindowExW(int dwExStyle, string lpClassName, string lpWindowName, int dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr pvParam);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string lpModuleName);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern ushort RegisterClassExW(ref WNDCLASSEXW wc);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateWindowExW(int dwExStyle, string lpClassName, string lpWindowName, int dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr pvParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr DefWindowProcW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
-  [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
-  [DllImport("user32.dll")] public static extern IntPtr SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr region, bool redraw);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+  [DllImport("gdi32.dll")] public static extern int CombineRgn(IntPtr result, IntPtr first, IntPtr second, int mode);
   [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr lParam);
   [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-  [DllImport("user32.dll")] public static extern IntPtr FillRect(IntPtr hDC, ref RECT lprc, IntPtr hBrush);
-  [DllImport("user32.dll")] public static extern IntPtr DrawTextW(IntPtr hDC, string lpchText, int cchTextMax, ref RECT lprc, uint format);
+  [DllImport("user32.dll")] public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hBrush);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int DrawTextW(IntPtr hDC, string lpchText, int cchTextMax, ref RECT lprc, uint format);
   [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(uint crColor);
   [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
-  [DllImport("gdi32.dll")] public static extern IntPtr CreatePen(int fnPenStyle, int nWidth, uint crColor);
+  [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateFontW(int height, int width, int escapement, int orientation, int weight, uint italic, uint underline, uint strikeout, uint charset, uint outputPrecision, uint clipPrecision, uint quality, uint pitch, string face);
   [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
-  [DllImport("gdi32.dll")] public static extern IntPtr Rectangle(IntPtr hDC, int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+  [DllImport("gdi32.dll")] public static extern uint SetTextColor(IntPtr hDC, uint crColor);
+  [DllImport("gdi32.dll")] public static extern int SetBkMode(IntPtr hDC, int iBkMode);
+  [DllImport("user32.dll")] public static extern bool ValidateRect(IntPtr hWnd, IntPtr lpRect);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-  [DllImport("user32.dll")] public static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
-  [DllImport("user32.dll")] public static extern IntPtr PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
   public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
   public delegate void WinEventProc(IntPtr hWinEventHook, uint evt, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, IntPtr dwEventParam);
   public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
   [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; public uint lPrivate; }
-  [StructLayout(LayoutKind.Sequential)] public struct WNDCLASSEXW { public uint cbSize; public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra; public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground; public string lpszMenuName; public string lpszClassName; public IntPtr hIconSm; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct WNDCLASSEXW { public uint cbSize; public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra; public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground; public string lpszMenuName; public string lpszClassName; public IntPtr hIconSm; }
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [StructLayout(LayoutKind.Sequential)] public struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
   [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
@@ -459,115 +467,181 @@ public static class InputMonitor {
   }
 }
 
-// Display overlay, mirroring the native helper: a layered topmost window
-// over the virtual desktop (EnumDisplayMonitors union), excluded from
-// captures with SetWindowDisplayAffinity, raised with SetWindowPos.
-// It draws the blue border plus the two native overlay strings --
-// status "Kilo is using your computer" and cancel "Esc to cancel" --
-// in WM_PAINT, fading in on show and out on hide. It never takes focus
-// (WS_EX_NOACTIVATE) and mouse input passes through (WS_EX_TRANSPARENT).
-// The message-pump thread also shuts the overlay down when the input
-// monitor latches a physical Escape.
+// Each monitor gets its own non-activating, click-through frame. Cut out the
+// entire interior before showing the window, even for the first compositor
+// frame. A failed region setup must never leave a full-screen window visible.
 public static class KiloOverlay {
-  static readonly object _lock = new object();
-  static bool _running;
-  static bool _registered;
-  static IntPtr _hwnd;
-  static byte _alpha = 128;
-  static WndProcDelegate _wndProc;
-  static WinInput.MonitorEnumProc _monitorProc;
-  static int _vx, _vy, _vw, _vh;
+  const string ClassName = "KiloComputerUseDisplayOverlay";
+  const int Border = 4, Banner = 36;
+  const uint Blue = 0x00D77800; // COLORREF for #0078D7
   delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  static readonly WndProcDelegate _wndProc = WndProc;
+  static readonly ManualResetEventSlim _ready = new ManualResetEventSlim();
+  static readonly ManualResetEventSlim _stop = new ManualResetEventSlim();
+  static Thread _thread;
+  static bool _registered;
+  static volatile bool _showing;
+  static volatile string _lastError = "";
 
-  public static bool Showing { get { lock (_lock) { return _running; } } }
+  public static bool Showing { get { return _showing; } }
+  public static string LastError { get { return _lastError; } }
+
+  // The JSON-lines loop serializes Show and Hide. Only the overlay thread
+  // owns the windows. Wait for actual creation before reporting success.
   public static void Show() {
-    lock (_lock) {
-      if (_running) return;
-      _running = true; _alpha = 128;
+    if (_showing) return;
+    Hide();
+    _stop.Reset();
+    _ready.Reset();
+    _lastError = "";
+    _thread = new Thread(Run);
+    _thread.IsBackground = true;
+    _thread.Start();
+    if (!_ready.Wait(2500)) {
+      _stop.Set();
+      throw new TimeoutException("Overlay startup timed out");
     }
-    Thread t = new Thread(Run);
-    t.IsBackground = true;
-    t.Start();
+    if (!_showing) {
+      if (InputMonitor.HasPhysicalEscape()) throw new InvalidOperationException("Stopped by physical Escape");
+      throw new InvalidOperationException(_lastError.Length > 0 ? _lastError : "Overlay closed during startup");
+    }
   }
+
   public static void Hide() {
-    lock (_lock) { if (!_running) return; }
-    IntPtr h;
-    lock (_lock) { h = _hwnd; }
-    if (h != IntPtr.Zero) WinInput.PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    if (_thread == null) return;
+    _stop.Set();
+    if (!_thread.Join(1500)) throw new TimeoutException("Overlay shutdown timed out");
+    _thread = null;
   }
-  static bool MonitorProc(IntPtr hMonitor, IntPtr hdcMonitor, ref WinInput.RECT rect, IntPtr dwData) {
-    // (signature uses WinInput.RECT; body below unions display rects)
-    // Union of all display rects = virtual desktop bounds.
-    if (_vw == 0) { _vx = rect.Left; _vy = rect.Top; _vw = rect.Right - rect.Left; _vh = rect.Bottom - rect.Top; }
-    else {
-      int l = Math.Min(_vx, rect.Left), t = Math.Min(_vy, rect.Top);
-      int r = Math.Max(_vx + _vw, rect.Right), b = Math.Max(_vy + _vh, rect.Bottom);
-      _vx = l; _vy = t; _vw = r - l; _vh = b - t;
+
+  internal static void SetFrameRegion(IntPtr hwnd, int w, int h) {
+    if (w <= 2 * Border || h <= Banner + Border) throw new ArgumentException("Display too small for overlay");
+    IntPtr outer = WinInput.CreateRectRgn(0, 0, w, h);
+    IntPtr hole = WinInput.CreateRectRgn(Border, Banner, w - Border, h - Border);
+    try {
+      if (outer == IntPtr.Zero || hole == IntPtr.Zero ||
+          WinInput.CombineRgn(outer, outer, hole, 4) != 3 || // RGN_DIFF -> COMPLEXREGION
+          WinInput.SetWindowRgn(hwnd, outer, false) == 0)
+        throw new InvalidOperationException("Could not create hollow overlay region");
+      outer = IntPtr.Zero; // Windows owns the region after SetWindowRgn succeeds.
+    } finally {
+      if (hole != IntPtr.Zero) WinInput.DeleteObject(hole);
+      if (outer != IntPtr.Zero) WinInput.DeleteObject(outer);
     }
-    return true;
   }
-  static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
-    if (msg == 0x000F) { Paint(hWnd); return IntPtr.Zero; } // WM_PAINT
-    if (msg == 0x0010) { WinInput.DestroyWindow(hWnd); return IntPtr.Zero; } // WM_CLOSE
-    return IntPtr.Zero;
+
+  static void Fill(IntPtr dc, IntPtr brush, int x, int y, int right, int bottom) {
+    WinInput.RECT rect = new WinInput.RECT { Left = x, Top = y, Right = right, Bottom = bottom };
+    if (WinInput.FillRect(dc, ref rect, brush) == 0) throw new InvalidOperationException("Overlay fill failed");
   }
-  static void Paint(IntPtr hWnd) {
+
+  internal static void DrawFrame(IntPtr dc, int w, int h) {
+    // Draw only the four strips. GDI Rectangle also fills its interior with
+    // the selected brush (white by default), which used to erase the banner.
+    IntPtr brush = WinInput.CreateSolidBrush(Blue);
+    if (brush == IntPtr.Zero) throw new InvalidOperationException("Overlay brush unavailable");
     try {
-      IntPtr dc = WinInput.GetDC(hWnd);
-      if (dc == IntPtr.Zero) return;
-      int w = _vw, h = _vh;
-      WinInput.RECT banner = new WinInput.RECT { Left = 0, Top = 0, Right = w, Bottom = 36 };
-      IntPtr brush = WinInput.CreateSolidBrush(0x00D78800); // 0,120,215 (BGR)
-      WinInput.FillRect(dc, ref banner, brush);
-      WinInput.RECT status = new WinInput.RECT { Left = 12, Top = 4, Right = w / 2, Bottom = 32 };
-      WinInput.DrawTextW(dc, "Kilo is using your computer", -1, ref status, 0x00000001 | 0x00000020 | 0x00000080);
-      WinInput.RECT cancel = new WinInput.RECT { Left = w / 2, Top = 4, Right = w - 12, Bottom = 32 };
-      WinInput.DrawTextW(dc, "Esc to cancel", -1, ref cancel, 0x00000002 | 0x00000020 | 0x00000080);
-      WinInput.DeleteObject(brush);
-      IntPtr pen = WinInput.CreatePen(0, 4, 0x00D78800);
-      IntPtr oldPen = WinInput.SelectObject(dc, pen);
-      WinInput.Rectangle(dc, 0, 0, w - 1, h - 1);
-      WinInput.SelectObject(dc, oldPen);
-      WinInput.DeleteObject(pen);
-      WinInput.ReleaseDC(hWnd, dc);
-    } catch {}
+      Fill(dc, brush, 0, 0, w, Banner);
+      Fill(dc, brush, 0, Banner, Border, h);
+      Fill(dc, brush, w - Border, Banner, w, h);
+      Fill(dc, brush, Border, h - Border, w - Border, h);
+    } finally { WinInput.DeleteObject(brush); }
+
+    IntPtr font = WinInput.CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI");
+    IntPtr previous = font == IntPtr.Zero ? IntPtr.Zero : WinInput.SelectObject(dc, font);
+    try {
+      WinInput.SetBkMode(dc, 1);
+      WinInput.SetTextColor(dc, 0x00FFFFFF);
+      WinInput.RECT status = new WinInput.RECT { Left = 14, Right = w - 130, Bottom = Banner };
+      WinInput.RECT cancel = new WinInput.RECT { Left = w - 130, Right = w - 14, Bottom = Banner };
+      const uint line = 0x04 | 0x20 | 0x800; // DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+      if (WinInput.DrawTextW(dc, "Kilo is using your computer", -1, ref status, line) == 0 ||
+          WinInput.DrawTextW(dc, "Esc to cancel", -1, ref cancel, line | 2) == 0)
+        throw new InvalidOperationException("Overlay text failed");
+    } finally {
+      if (previous != IntPtr.Zero) WinInput.SelectObject(dc, previous);
+      if (font != IntPtr.Zero) WinInput.DeleteObject(font);
+    }
   }
+
+  static void Paint(IntPtr hwnd) {
+    WinInput.RECT rect;
+    if (!WinInput.GetClientRect(hwnd, out rect)) throw new InvalidOperationException("Overlay size unavailable");
+    IntPtr dc = WinInput.GetDC(hwnd);
+    if (dc == IntPtr.Zero) throw new InvalidOperationException("Overlay DC unavailable");
+    try { DrawFrame(dc, rect.Right, rect.Bottom); }
+    finally { WinInput.ReleaseDC(hwnd, dc); }
+  }
+
+  static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
+    if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
+    if (msg == 0x000F) { // WM_PAINT
+      try { Paint(hwnd); }
+      catch (Exception ex) { _lastError = ex.Message; _stop.Set(); }
+      WinInput.ValidateRect(hwnd, IntPtr.Zero);
+      return IntPtr.Zero;
+    }
+    if (msg == 0x0010) { _stop.Set(); return IntPtr.Zero; } // WM_CLOSE
+    return WinInput.DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+
   static void Run() {
+    List<IntPtr> windows = new List<IntPtr>();
     try {
-      _monitorProc = MonitorProc;
-      WinInput.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _monitorProc, IntPtr.Zero);
-      if (_vw <= 0) { _vx = WinInput.VirtualX(); _vy = WinInput.VirtualY(); _vw = 1920; _vh = 1080; }
+      // Use physical monitor coordinates on this thread only.
+      try { WinInput.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {}
+      IntPtr inst = WinInput.GetModuleHandleW(null);
       if (!_registered) {
         WinInput.WNDCLASSEXW wc = new WinInput.WNDCLASSEXW();
         wc.cbSize = (uint)Marshal.SizeOf(typeof(WinInput.WNDCLASSEXW));
-        _wndProc = WndProc;
         wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc);
-        wc.hInstance = IntPtr.Zero;
-        wc.lpszClassName = "KiloComputerUseDisplayOverlay";
-        if (WinInput.RegisterClassW(ref wc)) _registered = true;
+        wc.hInstance = inst;
+        wc.lpszClassName = ClassName;
+        if (WinInput.RegisterClassExW(ref wc) == 0) throw new System.ComponentModel.Win32Exception();
+        _registered = true;
       }
-      int exStyle = unchecked((int)(0x00080000 | 0x00000020 | 0x08000000 | 0x00000080));
-      _hwnd = WinInput.CreateWindowExW(exStyle, "KiloComputerUseDisplayOverlay", "",
-        unchecked((int)0x80000000), _vx, _vy, _vw, _vh, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-      if (_hwnd == IntPtr.Zero) { lock (_lock) { _running = false; } return; }
-      WinInput.SetLayeredWindowAttributes(_hwnd, 0, _alpha, 2); // LWA_ALPHA
-      WinInput.SetWindowDisplayAffinity(_hwnd, 1); // WDA_EXCLUDEFROMCAPTURE
-      WinInput.SetWindowPos(_hwnd, new IntPtr(-1), _vx, _vy, _vw, _vh, 0x0020); // HWND_TOPMOST, SWP_FRAMECHANGED
+      List<WinInput.RECT> monitors = new List<WinInput.RECT>();
+      WinInput.MonitorEnumProc collect = delegate(IntPtr monitor, IntPtr dc, ref WinInput.RECT rect, IntPtr data) {
+        monitors.Add(rect);
+        return true;
+      };
+      if (!WinInput.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, collect, IntPtr.Zero) || monitors.Count == 0)
+        throw new InvalidOperationException("No displays found for overlay");
+
+      foreach (WinInput.RECT rect in monitors) {
+        int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+        // WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW | TOPMOST, WS_POPUP
+        IntPtr hwnd = WinInput.CreateWindowExW(0x80000 | 0x20 | 0x08000000 | 0x80 | 0x08, ClassName, "",
+          unchecked((int)0x80000000), rect.Left, rect.Top, w, h, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+        if (hwnd == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        windows.Add(hwnd);
+        SetFrameRegion(hwnd, w, h);
+        if (!WinInput.SetLayeredWindowAttributes(hwnd, 0, 255, 2)) throw new System.ComponentModel.Win32Exception();
+        WinInput.SetWindowDisplayAffinity(hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE, best effort
+        Paint(hwnd);
+      }
+      foreach (IntPtr hwnd in windows) {
+        if (_stop.IsSet || InputMonitor.HasPhysicalEscape()) return;
+        // HWND_TOPMOST, SWP_NOMOVE | NOSIZE | NOACTIVATE | SHOWWINDOW
+        if (!WinInput.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x53))
+          throw new System.ComponentModel.Win32Exception();
+      }
+      _showing = true;
+      _ready.Set();
       WinInput.MSG msg;
-      while (true) {
-        bool got = WinInput.PeekMessageW(out msg, _hwnd, 0, 0, 1);
-        if (got) { WinInput.TranslateMessage(ref msg); WinInput.DispatchMessageW(ref msg); }
-        if (InputMonitor.HasPhysicalEscape()) break;
-        if (_alpha < 255) { _alpha = (byte)Math.Min(255, _alpha + 32); WinInput.SetLayeredWindowAttributes(_hwnd, 0, _alpha, 2); WinInput.PostMessageW(_hwnd, 0x000F, IntPtr.Zero, IntPtr.Zero); }
-        Thread.Sleep(100);
-        if (_hwnd == IntPtr.Zero) break;
+      while (!_stop.IsSet && !InputMonitor.HasPhysicalEscape()) {
+        while (!_stop.IsSet && WinInput.PeekMessageW(out msg, IntPtr.Zero, 0, 0, 1)) {
+          WinInput.TranslateMessage(ref msg);
+          WinInput.DispatchMessageW(ref msg);
+        }
+        _stop.Wait(30);
       }
-      if (_hwnd != IntPtr.Zero) WinInput.DestroyWindow(_hwnd);
-      _hwnd = IntPtr.Zero;
-    } catch {
-      lock (_lock) { _running = false; }
+    } catch (Exception ex) {
+      _lastError = ex.Message;
     } finally {
-      lock (_lock) { _running = false; _hwnd = IntPtr.Zero; }
+      foreach (IntPtr hwnd in windows) WinInput.DestroyWindow(hwnd);
+      _showing = false;
+      _ready.Set();
     }
   }
 }
@@ -704,8 +778,14 @@ public static class KiloOverlay {
   }
 
   function Get-TopWindows {
-    return $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Children,
       [System.Windows.Automation.Condition]::TrueCondition)
+    $out = @()
+    foreach ($w in $all) {
+      try { if ($w.Current.ClassName -eq 'KiloComputerUseDisplayOverlay') { continue } } catch {}
+      $out += $w
+    }
+    return $out
   }
   function Get-WindowById($id) {
     # id is "pid:class" (unique per window) or a bare pid (first match).
@@ -1401,17 +1481,18 @@ public static class KiloOverlay {
       }
       $hookErr = $null
       try { $hookErr = [InputMonitor]::HookError } catch {}
-      $showing = $false
-      try { $showing = [KiloOverlay]::Showing } catch {}
+      $showing = $false; $overlayErr = ""
+      try { $showing = [KiloOverlay]::Showing; $overlayErr = [KiloOverlay]::LastError } catch {}
       Write-Result @{ ok = $true; pid = $PID; parent_pid = $script:ParentPid
         foreground = [WinInput]::Foreground().ToInt64()
         monitor = @{ available = [InputMonitor]::Available; hookError = $hookErr
           physicalEscape = [InputMonitor]::HasPhysicalEscape(); anyUserInput = [InputMonitor]::AnyUserInput()
           idleMs = [InputMonitor]::GetIdleMs() }
-        overlay = @{ showing = $showing }
+        overlay = @{ showing = $showing; error = $overlayErr }
         captured = $caps }
     }
     "close" {
+      [KiloOverlay]::Hide()
       $script:Shutdown = $true
       Write-Result @{ ok = $true; closed = $true }
     }
@@ -1424,11 +1505,7 @@ public static class KiloOverlay {
         inputIdleMs = [InputMonitor]::GetIdleMs(); inputTick = [InputMonitor]::GetTick() }
     }
     "show_overlay" {
-      # Native-style layered display overlay: KiloOverlay creates a
-      # topmost layered window over the virtual desktop, draws the blue
-      # border + "Kilo is using your computer" / "Esc to cancel" banner in
-      # WM_PAINT, and shuts down on a physical Escape from the hooks.
-      # Returns immediately; the overlay keeps running in this process.
+      # Acknowledge only after the per-monitor frames are ready.
       [KiloOverlay]::Show()
       Write-Result @{ ok = $true; showing = [KiloOverlay]::Showing }
     }
