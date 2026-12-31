@@ -35,6 +35,8 @@ Clone this repo anywhere, e.g. `C:\Users\<you>\computer-use`, then register it a
 
 Copy `kilo-plugin.js` to `~/.config/kilo/plugin/computer-use.js` so Kilo forwards turn completion/cancellation to the overlay. Restart Kilo (or toggle the server via `/mcps`) so both load. The server keeps one persistent `helper.ps1` session over JSON-lines stdio; params are passed through a file because PowerShell drops embedded double quotes from string arguments.
 
+Lifecycle debug logging is off by default. To enable it temporarily, create `%TEMP%\cache\computer-use\debug` or set `COMPUTER_USE_DEBUG=1`; plugin events and overlay transitions are appended to `%TEMP%\cache\computer-use\lifecycle.log`. Delete the `debug` file to stop logging.
+
 ## Tools (31)
 
 `list_windows`, `get_window_state`, `activate_window`, `click`, `click_element`, `scroll_element`, `press_key`, `type_text`, `set_value`, `scroll`, `drag`, `launch_app`, `get_screenshot`, `list_apps`, `get_window`, `move`, `move_relative`, `key_down`, `key_up`, `perform_secondary_action`, `select_text`, `paste`, `clipboard_read`, `clipboard_write`, `clipboard_release`, `drag_handle`, `show_overlay`, `hide_overlay`, `input_state`, `diagnostic_state`, `close`.

@@ -65,10 +65,6 @@ try {
     protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test-overlay-auto", version: "1.0" }
   });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-  const pluginSource = readFileSync(join(HERE, "kilo-plugin.js"), "utf8");
-  const pluginModule = await import(`data:text/javascript;base64,${Buffer.from(pluginSource).toString("base64")}`);
-  const lifecycle = await pluginModule.ComputerUseTurnLifecycle({});
-
   let d = await diag();
   check("diagnostic_state does not auto-show", d.helper.overlay.showing === false && d.server.overlay.showing === false);
   check("idle timeout configurable", d.server.overlay.idle_ms === IDLE, `idle_ms=${d.server.overlay.idle_ms}`);
@@ -80,17 +76,28 @@ try {
   check("tool activity auto-shows overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
   check("auto hide fallback is scheduled", d.server.overlay.pending_hide === true && d.server.overlay.mode === "auto");
 
-  await lifecycle.event({ event: { type: "session.idle" } });
-  d = await waitForTurnEndHide();
-  check("session idle hides overlay before idle fallback", d.helper.overlay.showing === false && d.server.overlay.showing === false);
-  check("turn end clears fallback timer", d.server.overlay.pending_hide === false);
-
-  await call("list_windows");
   await sleep(IDLE + 800);
   d = await diag();
-  check("overlay auto-hides after idle without turn signal", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+  check("idle fallback hides before plugin integration", d.helper.overlay.showing === false && d.server.overlay.showing === false);
   check("idle fallback timer cleared", d.server.overlay.pending_hide === false);
 
+  const pluginSource = readFileSync(join(HERE, "kilo-plugin.js"), "utf8");
+  const pluginModule = await import(`data:text/javascript;base64,${Buffer.from(pluginSource).toString("base64")}`);
+  const lifecycle = await pluginModule.ComputerUseTurnLifecycle({});
+  await sleep(250);
+  await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
+  await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "other-b" } } });
+  await call("list_windows");
+  await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "other-b", reason: "completed" } } });
+  await sleep(IDLE + 800);
+  d = await diag();
+  check("unrelated turn close preserves active overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
+  check("integrated overlay has no idle fallback", d.server.overlay.pending_hide === false);
+  await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "computer-a", reason: "completed" } } });
+  d = await waitForTurnEndHide();
+  check("turn close hides overlay immediately", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+
+  await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
   await call("list_windows");
   const shown = await call("show_overlay");
   check("manual show_overlay succeeds", !shown.isError, shown.content[0].text.slice(0, 40));
@@ -108,7 +115,7 @@ try {
   await call("list_windows");
   d = await diag();
   check("overlay auto-shows again after manual hide", d.server.overlay.showing === true && d.server.overlay.mode === "auto");
-  await lifecycle.event({ event: { type: "session.error" } });
+  await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "computer-a", reason: "interrupted" } } });
   d = await waitForTurnEndHide();
   check("session cancellation hides overlay", d.helper.overlay.showing === false && d.server.overlay.showing === false);
 

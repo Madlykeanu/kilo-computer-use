@@ -8,7 +8,7 @@
 // helper.ps1 process (UI Automation + SendInput via P/Invoke) over
 // JSON-lines stdio. No npm packages required.
 import { spawn } from "node:child_process";
-import { mkdirSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, watch, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -53,6 +53,16 @@ let overlayAutoShown = false;
 let overlayManual = false;
 let overlayTimer = null;
 let overlayToken = 0;
+const LIFECYCLE_LOG = join(TMP, "cache", "computer-use", "lifecycle.log");
+function lifecycleLog(type, details = {}) {
+  if (process.env.COMPUTER_USE_DEBUG !== "1" && !existsSync(join(TMP, "cache", "computer-use", "debug"))) return;
+  try {
+    mkdirSync(dirname(LIFECYCLE_LOG), { recursive: true });
+    appendFileSync(LIFECYCLE_LOG, JSON.stringify({
+      time: new Date().toISOString(), source: "server", pid: process.pid, type, ...details
+    }) + "\n");
+  } catch {}
+}
 
 function clearOverlayTimer() {
   if (overlayTimer) { clearTimeout(overlayTimer); overlayTimer = null; }
@@ -64,6 +74,7 @@ function resetOverlayState() {
   overlayManual = false;
 }
 async function autoShowOverlay() {
+  lifecycleLog("auto_show", { showing: overlayAutoShown, manual: overlayManual });
   if (overlayManual) { clearOverlayTimer(); return; }
   clearOverlayTimer();
   if (overlayAutoShown) return;
@@ -77,6 +88,7 @@ async function autoShowOverlay() {
   }
 }
 async function endTurn() {
+  lifecycleLog("turn_end", { showing: overlayAutoShown, manual: overlayManual });
   clearOverlayTimer();
   overlayToken++;
   overlayAutoShown = false;
@@ -90,19 +102,27 @@ async function endTurn() {
 }
 const TURN_SIGNAL_DIR = join(TMP, "cache", "computer-use", "turn-ended");
 const TURN_SIGNAL_NAME = String(process.ppid);
+let turnLifecycleIntegrated = existsSync(join(TURN_SIGNAL_DIR, TURN_SIGNAL_NAME));
 try {
   mkdirSync(TURN_SIGNAL_DIR, { recursive: true });
   const turnSignalWatcher = watch(TURN_SIGNAL_DIR, (eventType, filename) => {
-    if (String(filename) === TURN_SIGNAL_NAME) void endTurn();
+    if (String(filename) !== TURN_SIGNAL_NAME) return;
+    lifecycleLog("turn_signal");
+    turnLifecycleIntegrated = true;
+    clearOverlayTimer();
+    void endTurn();
   });
   turnSignalWatcher.unref();
 } catch (e) { log("turn-end watcher unavailable:", e.message); }
 function scheduleOverlayHide() {
+  if (turnLifecycleIntegrated) { clearOverlayTimer(); return; }
   if (overlayManual || !overlayAutoShown) return;
   clearOverlayTimer();
   const token = ++overlayToken;
+  lifecycleLog("idle_scheduled");
   overlayTimer = setTimeout(async () => {
     overlayTimer = null;
+    lifecycleLog("idle_hide");
     if (token !== overlayToken || overlayManual) return;
     overlayAutoShown = false;
     try {
@@ -178,6 +198,7 @@ function spawnHelper() {
   });
   child.on("exit", () => {
     if (helperChild !== child) return;
+    lifecycleLog("helper_exit");
     resetOverlayState();
     for (const [, p] of pending) { clearTimeout(p.timer); p.reject(new Error("helper exited")); }
     pending.clear();
@@ -977,6 +998,7 @@ async function handleToolInner(name, a) {
             showing: r.overlay?.showing === true,
             mode: overlayManual ? "manual" : "auto",
             idle_ms: OVERLAY_IDLE_MS,
+            turn_lifecycle: turnLifecycleIntegrated,
             pending_hide: overlayTimer !== null
           }
         }
