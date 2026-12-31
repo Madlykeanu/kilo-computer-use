@@ -110,15 +110,15 @@ try {
   ]);
   await sleep(100);
   d = await diag();
-  check("physical Escape is latched before guarded input", d.helper.monitor.physicalEscape === true);
+  check("injected Escape from another process is not latched", d.helper.monitor.physicalEscape === false);
   await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
-  const stopped = await call("press_key", { key: "escape" });
-  check("physical Escape stops guarded input", stopped.isError === true);
+  const notStopped = await call("move_relative", { dx: 0, dy: 0 });
+  check("injected Escape does not stop guarded input", notStopped.isError !== true);
   d = await diag();
-  check("physical Escape reaches server latch", d.server.stopped_by_escape === true);
+  check("injected Escape does not reach server stop latch", d.server.stopped_by_escape === false);
   await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "computer-a", reason: "interrupted" } } });
   d = await waitForTurnEndHide();
-  check("turn close resets helper and server Escape latches", d.helper.monitor.physicalEscape === false && d.server.stopped_by_escape === false);
+  check("turn close leaves injected Escape state clear", d.helper.monitor.physicalEscape === false && d.server.stopped_by_escape === false);
 
   await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
   await call("list_windows");

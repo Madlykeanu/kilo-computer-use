@@ -60,6 +60,45 @@ public static class OverlayTest {
     } finally { KiloOverlay.Hide(); }
   }
 
+  static void KeyboardEvent(int message, uint flags, bool expectedEscape) {
+    InputMonitor.ResetTurn();
+    IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WinInput.KBDLLHOOKSTRUCT)));
+    try {
+      WinInput.KBDLLHOOKSTRUCT data = new WinInput.KBDLLHOOKSTRUCT();
+      data.vkCode = 27; data.flags = flags;
+      Marshal.StructureToPtr(data, ptr, false);
+      typeof(InputMonitor).GetMethod("KbdProc", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+        .Invoke(null, new object[] { 0, new IntPtr(message), ptr });
+      if (InputMonitor.HasPhysicalEscape() != expectedEscape)
+        throw new Exception("Keyboard input filter misclassified Escape message " + message + " flags " + flags);
+    } finally { Marshal.FreeHGlobal(ptr); }
+  }
+  static void MouseEvent(uint flags, bool expectedInput) {
+    InputMonitor.ResetTurn();
+    IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WinInput.MSLLHOOKSTRUCT)));
+    try {
+      WinInput.MSLLHOOKSTRUCT data = new WinInput.MSLLHOOKSTRUCT();
+      data.flags = flags;
+      Marshal.StructureToPtr(data, ptr, false);
+      typeof(InputMonitor).GetMethod("MouseProc", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+        .Invoke(null, new object[] { 0, IntPtr.Zero, ptr });
+      if (InputMonitor.AnyUserInput() != expectedInput)
+        throw new Exception("Mouse input filter misclassified flags " + flags);
+    } finally { Marshal.FreeHGlobal(ptr); }
+  }
+  public static void InputFilter() {
+    KeyboardEvent(0x100, 0x10, false); // injected key-down
+    KeyboardEvent(0x100, 0x12, false); // lower-integrity injected key-down
+    KeyboardEvent(0x101, 0, false);    // physical key-up must not latch
+    KeyboardEvent(0x105, 0, false);    // physical system key-up must not latch
+    KeyboardEvent(0x100, 0, true);     // physical key-down
+    KeyboardEvent(0x104, 0, true);     // physical system key-down
+    MouseEvent(0x1, false);
+    MouseEvent(0x3, false);
+    MouseEvent(0, true);
+    InputMonitor.ResetTurn();
+  }
+
   public static void Check(int left, int top, int w, int h) {
     IntPtr hwnd = WinInput.CreateWindowExW(0x80000, "STATIC", "", unchecked((int)0x80000000),
       left, top, w, h, IntPtr.Zero, IntPtr.Zero, WinInput.GetModuleHandleW(null), IntPtr.Zero);
@@ -144,6 +183,8 @@ public static class OverlayTest {
 }
 '@
 Add-Type -TypeDefinition ($cs + "`n" + $test) -ReferencedAssemblies System.Drawing
+[OverlayTest]::InputFilter()
+Write-Output 'PASS: physical input filtering across injected events and Escape key transitions'
 [OverlayTest]::Check(0, 0, 1600, 900)
 [OverlayTest]::Check(1600, -199, 2560, 1440)
 Write-Output 'PASS: hollow regions, yellow pill, dark text, fading edges and unchanged interiors on both displays'

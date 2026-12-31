@@ -435,10 +435,11 @@ public static class WinInput {
 // Input monitor, mirroring the native helper: low-level keyboard/mouse
 // hooks (src/input/interruption.rs) installed once in a dedicated thread
 // with a message pump, plus a SetWinEventHook foreground tracker. Hook
-// callbacks record physical input attributed to the foreground window;
-// events raised while SendInput is fenced (WinInput.InInjection) are
-// dropped, so synthetic input never looks like the user intervening.
-// A physical Escape (VK_ESCAPE, 27) latches a stopped state for the turn.
+// callbacks record physical input attributed to the foreground window.
+// Events raised while SendInput is fenced locally, or marked injected by
+// Windows (including input from other helper processes), are dropped so
+// synthetic input never looks like the user intervening. A physical Escape
+// key-down (VK_ESCAPE, 27) latches a stopped state for the turn.
 public static class InputMonitor {
   static readonly object _lock = new object();
   static bool _available;
@@ -516,15 +517,27 @@ public static class InputMonitor {
     if (nCode >= 0 && !WinInput.InInjection()) {
       try {
         WinInput.KBDLLHOOKSTRUCT s = (WinInput.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(WinInput.KBDLLHOOKSTRUCT));
-        if (s.vkCode == 27) { lock (_lock) { _physicalEscape = true; } }
-        Record();
+        // LLKHF_LOWER_IL_INJECTED | LLKHF_INJECTED. Unlike the local fence,
+        // these flags also identify SendInput from concurrent helper processes.
+        if ((s.flags & 0x12) == 0) {
+          int message = wParam.ToInt32();
+          // Do not re-latch on a key-up delivered after the turn reset.
+          if (s.vkCode == 27 && (message == 0x100 || message == 0x104)) {
+            lock (_lock) { _physicalEscape = true; }
+          }
+          Record();
+        }
       } catch {}
     }
     return WinInput.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
   }
   static IntPtr MouseProc(int nCode, IntPtr wParam, IntPtr lParam) {
     if (nCode >= 0 && !WinInput.InInjection()) {
-      try { Record(); } catch {}
+      try {
+        WinInput.MSLLHOOKSTRUCT s = (WinInput.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(WinInput.MSLLHOOKSTRUCT));
+        // LLMHF_LOWER_IL_INJECTED | LLMHF_INJECTED.
+        if ((s.flags & 0x3) == 0) Record();
+      } catch {}
     }
     return WinInput.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
   }
