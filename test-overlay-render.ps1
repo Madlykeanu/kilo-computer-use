@@ -7,6 +7,11 @@ if ($source -notmatch "(?s)\`$cs = @'\r?\n(.*?)\r?\n'@") { throw 'Missing helper
 $cs = $Matches[1]
 $test = @'
 public static class OverlayTest {
+  static bool Near(int rgb, int marker, int tolerance) {
+    return Math.Abs(((rgb >> 16) & 255) - ((marker >> 16) & 255)) <= tolerance &&
+      Math.Abs(((rgb >> 8) & 255) - ((marker >> 8) & 255)) <= tolerance &&
+      Math.Abs((rgb & 255) - (marker & 255)) <= tolerance;
+  }
   [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr hwnd, IntPtr region);
   [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region, int x, int y);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
@@ -37,11 +42,8 @@ public static class OverlayTest {
           if (GetWindowRgn(hwnd, region) != 3 || PtInRegion(region, w/2, h/2))
             throw new Exception("Live frame has no hole");
           GetWindowDisplayAffinity(hwnd, out affinity);
-          uint banner = GetPixel(dc, w/2, 16);
-          uint edge = GetPixel(dc, 2, h/2);
-          Console.WriteLine("Frame {0}x{1} at ({2},{3}), affinity={4:X}, banner={5:X}, edge={6:X}",
-            w, h, r.Left, r.Top, affinity, banner, edge);
-          if (banner != 0xD77800 || edge != 0xD77800) throw new Exception("Expected blue banner and edge");
+          Console.WriteLine("Frame {0}x{1} at ({2},{3}), affinity={4:X}",
+            w, h, r.Left, r.Top, affinity);
         } finally {
           WinInput.ReleaseDC(hwnd, dc);
           WinInput.DeleteObject(region);
@@ -66,47 +68,77 @@ public static class OverlayTest {
     try {
       KiloOverlay.SetFrameRegion(hwnd, w, h);
       if (GetWindowRgn(hwnd, region) != 3 || PtInRegion(region, w/2, h/2) ||
-          PtInRegion(region, 4, 36) || PtInRegion(region, w-5, h-5) ||
+          PtInRegion(region, 96, 96) || PtInRegion(region, w-97, h-97) ||
           !PtInRegion(region, 3, h/2) || !PtInRegion(region, w-4, h/2) ||
           !PtInRegion(region, w/2, 35) || !PtInRegion(region, w/2, h-4))
-        throw new Exception("Expected hollow window with a banner and four edges");
+        throw new Exception("Expected hollow window with animated edges and a top pill");
     } finally {
       WinInput.DeleteObject(region);
       WinInput.DestroyWindow(hwnd);
     }
 
-    const int marker = 0x192435, blue = 0x0078D7;
+    const int marker = 0x192435, yellow = 0xF2C94C;
     var format = System.Drawing.Imaging.PixelFormat.Format32bppRgb;
-    using (var bitmap = new System.Drawing.Bitmap(w, h, format)) {
-      using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
-        graphics.Clear(System.Drawing.Color.FromArgb(0x19, 0x24, 0x35));
-        IntPtr dc = graphics.GetHdc();
-        try { KiloOverlay.DrawFrame(dc, w, h); }
-        finally { graphics.ReleaseHdc(dc); }
-      }
+    for (uint elapsed = 0; elapsed < 3000; elapsed += 500) {
+      using (var layer = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+      using (var bitmap = new System.Drawing.Bitmap(w, h, format)) {
+        using (var graphics = System.Drawing.Graphics.FromImage(layer))
+          KiloOverlay.DrawContent(graphics, w, h, elapsed, 1f);
+        IntPtr bits;
+        IntPtr hBitmap = KiloOverlay.BitmapToDib(layer, IntPtr.Zero, out bits);
+        try {
+          int centerAlpha = (Marshal.ReadInt32(bits, ((h/2) * w + w/2) * 4) >> 24) & 255;
+          int edgeAlpha = (Marshal.ReadInt32(bits, ((h/2) * w + 2) * 4) >> 24) & 255;
+          int cutoffAlpha = (Marshal.ReadInt32(bits, ((h/2) * w + 90) * 4) >> 24) & 255;
+          if (centerAlpha != 0 || cutoffAlpha != 0 || edgeAlpha == 0 || edgeAlpha == 255)
+            throw new Exception("DIB transfer did not preserve overlay alpha");
+        } finally { WinInput.DeleteObject(hBitmap); }
+        using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
+          graphics.Clear(System.Drawing.Color.FromArgb(0x19, 0x24, 0x35));
+          graphics.DrawImage(layer, 0, 0, w, h);
+        }
       var data = bitmap.LockBits(new System.Drawing.Rectangle(0, 0, w, h),
         System.Drawing.Imaging.ImageLockMode.ReadOnly, format);
       try {
         int[] row = new int[w];
-        int status = 0, cancel = 0;
+        int yellowPixels = 0, darkText = 0, minYellowY = h, maxYellowY = 0;
         for (int y = 0; y < h; y++) {
           Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, w);
           for (int x = 0; x < w; x++) {
             int rgb = row[x] & 0xffffff;
-            if (y < 36 && rgb != blue) {
-              if (rgb == 0xffffff) {
-                if (x < w/2) status++; else cancel++;
-              }
-              continue;
+            if (rgb == yellow) {
+              yellowPixels++;
+              minYellowY = Math.Min(minYellowY, y); maxYellowY = Math.Max(maxYellowY, y);
             }
-            bool edge = x < 4 || x >= w-4 || y < 36 || y >= h-4;
-            if (rgb != (edge ? blue : marker))
-              throw new Exception("Unexpected pixel at " + x + "," + y + ": " + rgb.ToString("X6"));
+            if (y >= 18 && y < 66 && x > w/2 - 220 && x < w/2 + 220) {
+              int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+              if (rgb != marker && r < 100 && g < 100 && b < 100) darkText++;
+            }
           }
         }
-        if (status < 50 || cancel < 50 || status + cancel > w * 4)
-          throw new Exception("Missing banner text or excessive white fill");
+        int center, edge, leftCutoff, rightCutoff, leftFeather, rightFeather, topFeather, bottomFeather;
+        Marshal.Copy(IntPtr.Add(data.Scan0, (h/2) * data.Stride), row, 0, w);
+        center = row[w/2] & 0xffffff;
+        edge = row[2] & 0xffffff;
+        leftCutoff = row[90] & 0xffffff;
+        rightCutoff = row[w-91] & 0xffffff;
+        leftFeather = row[80] & 0xffffff;
+        rightFeather = row[w-81] & 0xffffff;
+        Marshal.Copy(IntPtr.Add(data.Scan0, 80 * data.Stride), row, 0, w);
+        topFeather = row[w/4] & 0xffffff;
+        Marshal.Copy(IntPtr.Add(data.Scan0, (h-81) * data.Stride), row, 0, w);
+        bottomFeather = row[w/4] & 0xffffff;
+        if (center != marker) throw new Exception("Overlay painted the transparent interior");
+        if (leftCutoff != marker || rightCutoff != marker) throw new Exception("Gradient has a hard inner cutoff line");
+        if (!Near(leftFeather, marker, 6) || !Near(rightFeather, marker, 6) ||
+            !Near(topFeather, marker, 6) || !Near(bottomFeather, marker, 6))
+          throw new Exception("An edge fades through black instead of the desktop");
+        if (edge == marker || edge == yellow) throw new Exception("Expected a translucent fading edge");
+        if (yellowPixels < 100 || minYellowY < 18 || maxYellowY >= 66)
+          throw new Exception("Missing or misplaced yellow status pill");
+        if (darkText < 30) throw new Exception("Missing dark status/cancel text");
       } finally { bitmap.UnlockBits(data); }
+      }
     }
   }
 }
@@ -114,7 +146,7 @@ public static class OverlayTest {
 Add-Type -TypeDefinition ($cs + "`n" + $test) -ReferencedAssemblies System.Drawing
 [OverlayTest]::Check(0, 0, 1600, 900)
 [OverlayTest]::Check(1600, -199, 2560, 1440)
-Write-Output 'PASS: hollow regions, blue edges, banner text and unchanged interiors on both displays'
+Write-Output 'PASS: hollow regions, yellow pill, dark text, fading edges and unchanged interiors on both displays'
 if ($Live) {
   [OverlayTest]::Live()
   Write-Output 'PASS: live frames, focus, styles and simulated Escape latch'

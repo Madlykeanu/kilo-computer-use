@@ -9,7 +9,7 @@ Local desktop computer-use MCP server for Kilo (Windows), using an observe-act-r
 - **Act by coordinate**: `click`, `scroll`, `drag`, `move`, `move_relative`, `drag_handle` — screenshot-relative pixels, gated on the latest `screenshotId`. The helper uses `SetCursorPos` in virtual-screen pixels, so negative-origin monitors work.
 - **Keyboard / clipboard**: `press_key`, `key_down`, `key_up`, `type_text`, `paste` (restores the previous clipboard), `clipboard_read`, `clipboard_write`, `clipboard_release`.
 - **Safety**: the helper checks for a physical Escape press before every action and returns a stop message.
-- **Overlay** — Each monitor gets a click-through blue frame and a banner reading "Kilo is using your computer" and "Esc to cancel". Windows clips out the center before showing the frame. It appears automatically during computer use and hides after 12 s idle (override with `KILO_CU_OVERLAY_IDLE_MS`). `show_overlay` keeps it visible until `hide_overlay`, a physical Escape, or shutdown.
+- **Overlay** — Each monitor gets a click-through yellow status pill reading "Kilo is using your computer" and "Esc to cancel", with shimmering text, a soft halo, and animated inward-fading yellow edges. Windows clips out the center and uses per-pixel transparency before showing the overlay. It appears automatically during computer use and hides after 12 s idle (override with `KILO_CU_OVERLAY_IDLE_MS`). `show_overlay` keeps it visible until `hide_overlay`, a physical Escape, or shutdown.
 
 Element indexes are only valid for the state that produced them — re-capture `get_window_state` after every action.
 

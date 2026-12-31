@@ -40,7 +40,7 @@ const dragHandles = new Map();
 // the next tool result so the model re-observes instead of acting on a
 // stale view after the user interacted with the desktop.
 let userInputNotice = null;
-// Automatic overlay: show the blue frame/banner while computer-use tools are
+// Automatic overlay: show the yellow status pill/edge glow while computer-use tools are
 // active, and hide it after a short idle period. MCP has no turn-end signal,
 // so inactivity is the available proxy. Explicit show_overlay keeps the
 // overlay visible until hide_overlay or the physical Escape stop.
@@ -633,12 +633,12 @@ const TOOLS = [
   },
   {
     name: "show_overlay",
-    description: "Show the blue frame/banner overlay ('Kilo is using your computer - press Esc to stop'). It is click-through and never takes focus. The overlay is shown automatically during computer-use tool activity and hides after an idle period; use this tool to keep it visible until hide_overlay or a physical Escape. Returns immediately; the overlay runs in the persistent helper.",
+    description: "Show the yellow status-pill/edge-glow overlay ('Kilo is using your computer - press Esc to stop'). It is click-through and never takes focus. The overlay is shown automatically during computer-use tool activity and hides after an idle period; use this tool to keep it visible until hide_overlay or a physical Escape. Returns immediately; the overlay runs in the persistent helper.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {
     name: "hide_overlay",
-    description: "Hide the blue frame/banner overlay immediately. It will be shown again automatically on the next computer-use tool call.",
+    description: "Hide the yellow status-pill/edge-glow overlay immediately. It will be shown again automatically on the next computer-use tool call.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {
@@ -914,7 +914,7 @@ async function handleToolInner(name, a) {
         return { content: textContent(`Error: ${r.error || "Overlay did not appear"}`), isError: true };
       }
       overlayManual = true; overlayAutoShown = false;
-      return { content: textContent("Overlay showing: blue frame + banner 'Kilo is using your computer' / 'Esc to cancel'. It stays visible until hide_overlay or the physical Escape key. Returns immediately; the overlay runs in the persistent helper while you keep acting.") };
+      return { content: textContent("Overlay showing: yellow status pill + edge glow, 'Kilo is using your computer' / 'Esc to cancel'. It stays visible until hide_overlay or the physical Escape key. Returns immediately; the overlay runs in the persistent helper while you keep acting.") };
     }
     case "hide_overlay": {
       clearOverlayTimer(); overlayToken++;

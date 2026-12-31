@@ -32,6 +32,9 @@ try {
   $cs = @'
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Threading;
 public static class WinInput {
@@ -90,6 +93,12 @@ public static class WinInput {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int DrawTextW(IntPtr hDC, string lpchText, int cchTextMax, ref RECT lprc, uint format);
   [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(uint crColor);
   [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+  [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] public static extern void CopyMemory(IntPtr destination, IntPtr source, uint length);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+  [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hDC);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
   [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateFontW(int height, int width, int escapement, int orientation, int weight, uint italic, uint underline, uint strikeout, uint charset, uint outputPrecision, uint clipPrecision, uint quality, uint pitch, string face);
   [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
   [DllImport("gdi32.dll")] public static extern uint SetTextColor(IntPtr hDC, uint crColor);
@@ -103,6 +112,9 @@ public static class WinInput {
   [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; public uint lPrivate; }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct WNDCLASSEXW { public uint cbSize; public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra; public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground; public string lpszMenuName; public string lpszClassName; public IntPtr hIconSm; }
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx; public int cy; }
+  [StructLayout(LayoutKind.Sequential)] public struct BLENDFUNCTION { public byte BlendOp; public byte BlendFlags; public byte SourceConstantAlpha; public byte AlphaFormat; }
+  [StructLayout(LayoutKind.Sequential)] public struct BITMAPINFOHEADER { public uint Size; public int Width; public int Height; public ushort Planes; public ushort BitCount; public uint Compression; public uint SizeImage; public int XPelsPerMeter; public int YPelsPerMeter; public uint ColorsUsed; public uint ColorsImportant; }
   [StructLayout(LayoutKind.Sequential)] public struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
   [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
   // Injection fencing: native interruption.rs drops hook events raised
@@ -467,13 +479,24 @@ public static class InputMonitor {
   }
 }
 
-// Each monitor gets its own non-activating, click-through frame. Cut out the
-// entire interior before showing the window, even for the first compositor
-// frame. A failed region setup must never leave a full-screen window visible.
+// Each monitor gets its own non-activating, click-through overlay. Rendering
+// follows OpenAI's native composition overlay: a small rounded status pill and
+// inward-fading animated edges. Kilo uses yellow instead of OpenAI's blue.
+// Per-pixel layered bitmaps preserve transparency; the central region is also
+// clipped out before the first frame so no full-screen paint can flash white.
 public static class KiloOverlay {
   const string ClassName = "KiloComputerUseDisplayOverlay";
-  const int Border = 4, Banner = 36;
-  const uint Blue = 0x00D77800; // COLORREF for #0078D7
+  const string StatusText = "Kilo is using your computer";
+  const string CancelText = "Esc to cancel";
+  const float MaxEdge = 96f, PillHeight = 48f, PillTop = 18f, PillRadius = 8f;
+  static readonly Color Accent = Color.FromArgb(242, 201, 76);   // Kilo yellow
+  static readonly Color Halo = Color.FromArgb(255, 232, 160);
+  static readonly Color Ink = Color.FromArgb(32, 28, 10);
+  sealed class OverlayWindow {
+    public IntPtr Hwnd;
+    public int Left, Top, Width, Height;
+    public float Scale;
+  }
   delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   static readonly WndProcDelegate _wndProc = WndProc;
   static readonly ManualResetEventSlim _ready = new ManualResetEventSlim();
@@ -514,10 +537,13 @@ public static class KiloOverlay {
     _thread = null;
   }
 
-  internal static void SetFrameRegion(IntPtr hwnd, int w, int h) {
-    if (w <= 2 * Border || h <= Banner + Border) throw new ArgumentException("Display too small for overlay");
+  internal static void SetFrameRegion(IntPtr hwnd, int w, int h) { SetFrameRegion(hwnd, w, h, 1f); }
+  internal static void SetFrameRegion(IntPtr hwnd, int w, int h, float scale) {
+    int inset = (int)Math.Ceiling(Math.Min(MaxEdge * scale, Math.Min(w, h) / 2f));
+    inset = Math.Max(4, inset);
+    if (w <= 2 * inset || h <= 2 * inset) throw new ArgumentException("Display too small for overlay");
     IntPtr outer = WinInput.CreateRectRgn(0, 0, w, h);
-    IntPtr hole = WinInput.CreateRectRgn(Border, Banner, w - Border, h - Border);
+    IntPtr hole = WinInput.CreateRectRgn(inset, inset, w - inset, h - inset);
     try {
       if (outer == IntPtr.Zero || hole == IntPtr.Zero ||
           WinInput.CombineRgn(outer, outer, hole, 4) != 3 || // RGN_DIFF -> COMPLEXREGION
@@ -530,63 +556,197 @@ public static class KiloOverlay {
     }
   }
 
-  static void Fill(IntPtr dc, IntPtr brush, int x, int y, int right, int bottom) {
-    WinInput.RECT rect = new WinInput.RECT { Left = x, Top = y, Right = right, Bottom = bottom };
-    if (WinInput.FillRect(dc, ref rect, brush) == 0) throw new InvalidOperationException("Overlay fill failed");
+  static GraphicsPath Rounded(RectangleF rect, float radius) {
+    GraphicsPath path = new GraphicsPath();
+    float diameter = Math.Max(0, radius * 2);
+    diameter = Math.Min(diameter, Math.Min(rect.Width, rect.Height));
+    if (diameter <= 0) path.AddRectangle(rect);
+    else {
+      path.AddArc(rect.X, rect.Y, diameter, diameter, 180, 90);
+      path.AddArc(rect.Right - diameter, rect.Y, diameter, diameter, 270, 90);
+      path.AddArc(rect.Right - diameter, rect.Bottom - diameter, diameter, diameter, 0, 90);
+      path.AddArc(rect.X, rect.Bottom - diameter, diameter, diameter, 90, 90);
+      path.CloseFigure();
+    }
+    return path;
   }
 
-  internal static void DrawFrame(IntPtr dc, int w, int h) {
-    // Draw only the four strips. GDI Rectangle also fills its interior with
-    // the selected brush (white by default), which used to erase the banner.
-    IntPtr brush = WinInput.CreateSolidBrush(Blue);
-    if (brush == IntPtr.Zero) throw new InvalidOperationException("Overlay brush unavailable");
-    try {
-      Fill(dc, brush, 0, 0, w, Banner);
-      Fill(dc, brush, 0, Banner, Border, h);
-      Fill(dc, brush, w - Border, Banner, w, h);
-      Fill(dc, brush, Border, h - Border, w - Border, h);
-    } finally { WinInput.DeleteObject(brush); }
+  static void FillRounded(Graphics graphics, RectangleF rect, float radius, Color color) {
+    using (GraphicsPath path = Rounded(rect, radius))
+    using (SolidBrush brush = new SolidBrush(color)) graphics.FillPath(brush, path);
+  }
 
-    IntPtr font = WinInput.CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI");
-    IntPtr previous = font == IntPtr.Zero ? IntPtr.Zero : WinInput.SelectObject(dc, font);
-    try {
-      WinInput.SetBkMode(dc, 1);
-      WinInput.SetTextColor(dc, 0x00FFFFFF);
-      WinInput.RECT status = new WinInput.RECT { Left = 14, Right = w - 130, Bottom = Banner };
-      WinInput.RECT cancel = new WinInput.RECT { Left = w - 130, Right = w - 14, Bottom = Banner };
-      const uint line = 0x04 | 0x20 | 0x800; // DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
-      if (WinInput.DrawTextW(dc, "Kilo is using your computer", -1, ref status, line) == 0 ||
-          WinInput.DrawTextW(dc, "Esc to cancel", -1, ref cancel, line | 2) == 0)
-        throw new InvalidOperationException("Overlay text failed");
-    } finally {
-      if (previous != IntPtr.Zero) WinInput.SelectObject(dc, previous);
-      if (font != IntPtr.Zero) WinInput.DeleteObject(font);
+  static GraphicsPath TextPath(string text, FontFamily family, FontStyle style, float scale) {
+    GraphicsPath path = new GraphicsPath();
+    path.AddString(text, family, (int)style, 16f * scale, PointF.Empty, StringFormat.GenericTypographic);
+    return path;
+  }
+
+  static float EdgeAlpha(float t) {
+    if (t <= 0.18f) return 0.58f + (0.36f - 0.58f) * (t / 0.18f);
+    if (t <= 0.58f) return 0.36f + (0.12f - 0.36f) * ((t - 0.18f) / 0.40f);
+    if (t <= 0.85f) return 0.12f * (1f - (t - 0.58f) / 0.27f);
+    return 0f;
+  }
+
+  static void DrawEdge(Graphics graphics, RectangleF rect, bool vertical, bool reverse, float opacity) {
+    float length = vertical ? rect.Height : rect.Width;
+    if (length <= 0) return;
+    // GDI+ alpha gradients interpolate through black at their transparent
+    // end, leaving a visible rectangular outline. Explicit solid strips
+    // blend every step directly over the existing desktop pixels instead.
+    using (SolidBrush brush = new SolidBrush(Accent)) {
+      for (int i = 0; i < (int)Math.Ceiling(length); i++) {
+        float t = (i + 0.5f) / length;
+        if (reverse) t = 1f - t;
+        int alpha = (int)Math.Round(255f * EdgeAlpha(t) * opacity);
+        if (alpha <= 0) continue;
+        brush.Color = Color.FromArgb(alpha, Accent);
+        float size = Math.Min(1f, length - i);
+        if (vertical) graphics.FillRectangle(brush, rect.X, rect.Y + i, rect.Width, size);
+        else graphics.FillRectangle(brush, rect.X + i, rect.Y, size, rect.Height);
+      }
     }
   }
 
-  static void Paint(IntPtr hwnd) {
-    WinInput.RECT rect;
-    if (!WinInput.GetClientRect(hwnd, out rect)) throw new InvalidOperationException("Overlay size unavailable");
-    IntPtr dc = WinInput.GetDC(hwnd);
-    if (dc == IntPtr.Zero) throw new InvalidOperationException("Overlay DC unavailable");
-    try { DrawFrame(dc, rect.Right, rect.Bottom); }
-    finally { WinInput.ReleaseDC(hwnd, dc); }
+  static void DrawPill(Graphics graphics, int width, uint elapsed, float scale) {
+    using (FontFamily family = new FontFamily("Segoe UI"))
+    using (GraphicsPath status = TextPath(StatusText, family, FontStyle.Regular, scale))
+    using (GraphicsPath cancel = TextPath(CancelText, family, FontStyle.Bold, scale)) {
+      RectangleF statusBounds = status.GetBounds();
+      RectangleF cancelBounds = cancel.GetBounds();
+      float statusWidth = (float)Math.Ceiling(statusBounds.Width);
+      float cancelWidth = (float)Math.Ceiling(cancelBounds.Width);
+      float pillWidth = statusWidth + cancelWidth + 60f * scale;
+      float pillHeight = PillHeight * scale;
+      float x = (width - pillWidth) / 2f, y = PillTop * scale;
+      RectangleF pill = new RectangleF(x, y, pillWidth, pillHeight);
+
+      // The native pill has an 18px soft accent-colored halo. Concentric
+      // antialiased rounds approximate that blur without a native GPU effect.
+      int blur = Math.Max(1, (int)Math.Ceiling(18f * scale));
+      for (int i = blur; i >= 1; i--) {
+        float expand = i;
+        int alpha = Math.Max(1, (int)Math.Round(20f * (1f - i / (float)(blur + 1))));
+        FillRounded(graphics, new RectangleF(x - expand, y - expand, pillWidth + 2 * expand, pillHeight + 2 * expand),
+          PillRadius * scale + expand, Color.FromArgb(alpha, Halo));
+      }
+      FillRounded(graphics, pill, PillRadius * scale, Accent);
+
+      float statusX = x + 16f * scale - statusBounds.Left;
+      float statusY = y + (pillHeight - statusBounds.Height) / 2f - statusBounds.Top;
+      using (Matrix transform = new Matrix()) { transform.Translate(statusX, statusY); status.Transform(transform); }
+      float separatorX = x + 16f * scale + statusWidth + 12f * scale;
+      float separatorHeight = 20f * scale;
+      using (SolidBrush separator = new SolidBrush(Color.FromArgb(204, Ink)))
+        graphics.FillRectangle(separator, separatorX, y + (pillHeight - separatorHeight) / 2f, 4f * scale, separatorHeight);
+
+      using (SolidBrush baseText = new SolidBrush(Color.FromArgb(223, Ink))) graphics.FillPath(baseText, status);
+      // A two-second transparent/opaque/transparent band sweeps the status
+      // text, matching the native shimmer gradient's 0/.4/.6/1 stops.
+      float progress = (elapsed % 2000) / 2000f;
+      float bandWidth = Math.Max(1f, statusWidth);
+      float bandX = x + 16f * scale - bandWidth + progress * (statusWidth + 2f * bandWidth);
+      RectangleF band = new RectangleF(bandX, y, bandWidth, pillHeight);
+      using (LinearGradientBrush shimmer = new LinearGradientBrush(band, Color.Transparent, Color.Transparent, LinearGradientMode.Horizontal)) {
+        shimmer.InterpolationColors = new ColorBlend {
+          Positions = new float[] { 0f, 0.4f, 0.6f, 1f },
+          Colors = new Color[] { Color.FromArgb(0, Ink), Color.FromArgb(255, Ink), Color.FromArgb(255, Ink), Color.FromArgb(0, Ink) }
+        };
+        graphics.SetClip(status);
+        graphics.FillRectangle(shimmer, band);
+        graphics.ResetClip();
+      }
+
+      float cancelX = separatorX + 4f * scale + 12f * scale - cancelBounds.Left;
+      float cancelY = y + (pillHeight - cancelBounds.Height) / 2f - cancelBounds.Top;
+      using (Matrix transform = new Matrix()) { transform.Translate(cancelX, cancelY); cancel.Transform(transform); }
+      using (SolidBrush cancelBrush = new SolidBrush(Ink)) graphics.FillPath(cancelBrush, cancel);
+    }
+  }
+
+  internal static void DrawContent(Graphics graphics, int w, int h, uint elapsed, float scale) {
+    graphics.SmoothingMode = SmoothingMode.AntiAlias;
+    graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+    // Three-second breathe: 88% -> 100% -> 88% thickness and 76% -> 100%
+    // -> 76% opacity, with the native edge-gradient stops intact.
+    float phase = (elapsed % 3000) / 3000f;
+    float wave = 0.5f - 0.5f * (float)Math.Cos(phase * 2.0 * Math.PI);
+    float thickness = Math.Min(MaxEdge * scale * (0.88f + 0.12f * wave), Math.Min(w, h) / 2f);
+    float opacity = 0.76f + 0.24f * wave;
+    DrawEdge(graphics, new RectangleF(0, 0, w, thickness), true, false, opacity);
+    DrawEdge(graphics, new RectangleF(0, h - thickness, w, thickness), true, true, opacity);
+    DrawEdge(graphics, new RectangleF(0, 0, thickness, h), false, false, opacity);
+    DrawEdge(graphics, new RectangleF(w - thickness, 0, thickness, h), false, true, opacity);
+    DrawPill(graphics, w, elapsed, scale);
+  }
+
+  static float WindowScale(IntPtr hwnd) {
+    try {
+      uint dpi = WinInput.GetDpiForWindow(hwnd);
+      if (dpi != 0) return Math.Max(0.5f, dpi / 96f);
+    } catch (EntryPointNotFoundException) {}
+    return 1f;
+  }
+
+  internal static IntPtr BitmapToDib(Bitmap bitmap, IntPtr hdc, out IntPtr bits) {
+    BitmapData data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height),
+      ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+    try {
+      WinInput.BITMAPINFOHEADER info = new WinInput.BITMAPINFOHEADER {
+        Size = 40, Width = bitmap.Width, Height = -bitmap.Height,
+        Planes = 1, BitCount = 32, Compression = 0
+      };
+      IntPtr dib = WinInput.CreateDIBSection(hdc, ref info, 0, out bits, IntPtr.Zero, 0);
+      if (dib == IntPtr.Zero || bits == IntPtr.Zero) {
+        if (dib != IntPtr.Zero) WinInput.DeleteObject(dib);
+        throw new System.ComponentModel.Win32Exception();
+      }
+      int bytes = bitmap.Width * 4;
+      for (int y = 0; y < bitmap.Height; y++)
+        WinInput.CopyMemory(IntPtr.Add(bits, y * bytes), IntPtr.Add(data.Scan0, y * data.Stride), (uint)bytes);
+      return dib;
+    } finally { bitmap.UnlockBits(data); }
+  }
+
+  static void Render(OverlayWindow window, uint elapsed) {
+    using (Bitmap bitmap = new Bitmap(window.Width, window.Height, PixelFormat.Format32bppPArgb))
+    using (Graphics graphics = Graphics.FromImage(bitmap)) {
+      DrawContent(graphics, window.Width, window.Height, elapsed, window.Scale);
+      IntPtr screen = WinInput.GetDC(IntPtr.Zero);
+      IntPtr dc = IntPtr.Zero, hBitmap = IntPtr.Zero, previous = IntPtr.Zero;
+      try {
+        if (screen == IntPtr.Zero) throw new InvalidOperationException("Screen DC unavailable");
+        dc = WinInput.CreateCompatibleDC(screen);
+        if (dc == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr bits;
+        hBitmap = BitmapToDib(bitmap, screen, out bits);
+        if (hBitmap == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        previous = WinInput.SelectObject(dc, hBitmap);
+        WinInput.POINT destination = new WinInput.POINT { X = window.Left, Y = window.Top };
+        WinInput.POINT source = new WinInput.POINT { X = 0, Y = 0 };
+        WinInput.SIZE size = new WinInput.SIZE { cx = window.Width, cy = window.Height };
+        WinInput.BLENDFUNCTION blend = new WinInput.BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+        if (!WinInput.UpdateLayeredWindow(window.Hwnd, screen, ref destination, ref size, dc, ref source, 0, ref blend, 2))
+          throw new System.ComponentModel.Win32Exception();
+      } finally {
+        if (previous != IntPtr.Zero) WinInput.SelectObject(dc, previous);
+        if (hBitmap != IntPtr.Zero) WinInput.DeleteObject(hBitmap);
+        if (dc != IntPtr.Zero) WinInput.DeleteDC(dc);
+        if (screen != IntPtr.Zero) WinInput.ReleaseDC(IntPtr.Zero, screen);
+      }
+    }
   }
 
   static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
     if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
-    if (msg == 0x000F) { // WM_PAINT
-      try { Paint(hwnd); }
-      catch (Exception ex) { _lastError = ex.Message; _stop.Set(); }
-      WinInput.ValidateRect(hwnd, IntPtr.Zero);
-      return IntPtr.Zero;
-    }
+    if (msg == 0x000F) { WinInput.ValidateRect(hwnd, IntPtr.Zero); return IntPtr.Zero; } // WM_PAINT
     if (msg == 0x0010) { _stop.Set(); return IntPtr.Zero; } // WM_CLOSE
     return WinInput.DefWindowProcW(hwnd, msg, wParam, lParam);
   }
 
   static void Run() {
-    List<IntPtr> windows = new List<IntPtr>();
+    List<OverlayWindow> windows = new List<OverlayWindow>();
     try {
       // Use physical monitor coordinates on this thread only.
       try { WinInput.SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {}
@@ -614,39 +774,43 @@ public static class KiloOverlay {
         IntPtr hwnd = WinInput.CreateWindowExW(0x80000 | 0x20 | 0x08000000 | 0x80 | 0x08, ClassName, "",
           unchecked((int)0x80000000), rect.Left, rect.Top, w, h, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
         if (hwnd == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
-        windows.Add(hwnd);
-        SetFrameRegion(hwnd, w, h);
-        if (!WinInput.SetLayeredWindowAttributes(hwnd, 0, 255, 2)) throw new System.ComponentModel.Win32Exception();
+        OverlayWindow window = new OverlayWindow { Hwnd = hwnd, Left = rect.Left, Top = rect.Top, Width = w, Height = h, Scale = WindowScale(hwnd) };
+        windows.Add(window);
+        SetFrameRegion(hwnd, w, h, window.Scale);
         WinInput.SetWindowDisplayAffinity(hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE, best effort
-        Paint(hwnd);
+        Render(window, 0);
       }
-      foreach (IntPtr hwnd in windows) {
+      foreach (OverlayWindow window in windows) {
         if (_stop.IsSet || InputMonitor.HasPhysicalEscape()) return;
         // HWND_TOPMOST, SWP_NOMOVE | NOSIZE | NOACTIVATE | SHOWWINDOW
-        if (!WinInput.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x53))
+        if (!WinInput.SetWindowPos(window.Hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x53))
           throw new System.ComponentModel.Win32Exception();
       }
       _showing = true;
       _ready.Set();
+      uint started = (uint)Environment.TickCount;
       WinInput.MSG msg;
       while (!_stop.IsSet && !InputMonitor.HasPhysicalEscape()) {
         while (!_stop.IsSet && WinInput.PeekMessageW(out msg, IntPtr.Zero, 0, 0, 1)) {
           WinInput.TranslateMessage(ref msg);
           WinInput.DispatchMessageW(ref msg);
         }
-        _stop.Wait(30);
+        if (_stop.IsSet || InputMonitor.HasPhysicalEscape()) break;
+        uint elapsed = (uint)Environment.TickCount - started;
+        foreach (OverlayWindow window in windows) Render(window, elapsed);
+        _stop.Wait(33);
       }
     } catch (Exception ex) {
       _lastError = ex.Message;
     } finally {
-      foreach (IntPtr hwnd in windows) WinInput.DestroyWindow(hwnd);
+      foreach (OverlayWindow window in windows) WinInput.DestroyWindow(window.Hwnd);
       _showing = false;
       _ready.Set();
     }
   }
 }
 '@
-  Add-Type -TypeDefinition $cs -Language CSharp
+  Add-Type -TypeDefinition $cs -Language CSharp -ReferencedAssemblies System.Drawing
 
   # Persistent process: install the low-level input hooks ONCE. They live
   # for the lifetime of the helper (as in the native helper), so user-input
