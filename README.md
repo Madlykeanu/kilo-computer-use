@@ -5,7 +5,7 @@ Local desktop computer-use MCP server for Kilo (Windows), using an observe-act-r
 ## What it does
 
 - **Observe**: `list_windows`, `list_apps`, `get_window`, `get_window_state` — UIA accessibility tree (indexed elements, `invoke`/`value` flags, focused element) plus a screenshot of the **virtual screen** (union of all monitors, so multi-display setups work).
-- **Act by element**: `click` (by `element_index`, via `InvokePattern` when available, otherwise element-center click), `set_value`, `perform_secondary_action`, `select_text`.
+- **Act by element**: `click` (by `element_index`, using an element-center mouse click for normal click semantics), verified `set_value`, `perform_secondary_action`, `select_text`.
 - **Act by coordinate**: `click`, `scroll`, `drag`, `move`, `move_relative`, `drag_handle` — screenshot-relative pixels, gated on the latest `screenshotId`. The helper uses `SetCursorPos` in virtual-screen pixels, so negative-origin monitors work.
 - **Keyboard / clipboard**: `press_key`, `key_down`, `key_up`, `type_text`, `paste` (restores the previous clipboard), `clipboard_read`, `clipboard_write`, `clipboard_release`.
 - **Safety**: the helper checks for a physical Escape press before every action and returns a stop message.

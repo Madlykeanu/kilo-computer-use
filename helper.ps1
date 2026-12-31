@@ -297,10 +297,13 @@ public static class WinInput {
     try {
       MoveTo(fromX, fromY);
       SendMouse(LEFTDOWN);
+      System.Threading.Thread.Sleep(40);
       for (int i = 1; i <= 10; i++) {
         int x = fromX + (toX - fromX) * i / 10;
         int y = fromY + (toY - fromY) * i / 10;
         MoveTo(x, y);
+        // Chromium and other UI frameworks coalesce moves sent in one burst.
+        System.Threading.Thread.Sleep(20);
       }
       SendMouse(LEFTUP);
     } finally { EndInjection(); }
@@ -309,16 +312,28 @@ public static class WinInput {
     BeginInjection();
     try {
       MoveTo(x, y);
-      INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)delta; inp.mi.flags = WHEEL;
-      SendChecked(inp);
+      int remaining = delta;
+      while (remaining != 0) {
+        int step = Math.Sign(remaining) * Math.Min(120, Math.Abs(remaining));
+        INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)step; inp.mi.flags = WHEEL;
+        SendChecked(inp);
+        remaining -= step;
+        if (remaining != 0) System.Threading.Thread.Sleep(8);
+      }
     } finally { EndInjection(); }
   }
   public static void WheelH(int x, int y, int delta) {
     BeginInjection();
     try {
       MoveTo(x, y);
-      INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)delta; inp.mi.flags = WHEEL_H;
-      SendChecked(inp);
+      int remaining = delta;
+      while (remaining != 0) {
+        int step = Math.Sign(remaining) * Math.Min(120, Math.Abs(remaining));
+        INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)step; inp.mi.flags = WHEEL_H;
+        SendChecked(inp);
+        remaining -= step;
+        if (remaining != 0) System.Threading.Thread.Sleep(8);
+      }
     } finally { EndInjection(); }
   }
   // Native input synthesis goes through SendInput (not keybd_event);
@@ -1104,18 +1119,19 @@ public static class KiloOverlay {
   }
   function Get-CapturedWindow($windowId) {
     if ([string]::IsNullOrWhiteSpace("$windowId")) { throw "window id is required" }
-    $id = "$windowId"
-    if (-not $script:Captured.ContainsKey($id)) { throw "call get_window_state before using this window" }
-    $window = Get-WindowById $id
+    $window = Get-WindowById $windowId
     if (-not $window) { throw "window changed; call get_window_state before using this window" }
+    # list_windows accepts legacy short ids, while observations are cached
+    # under the canonical pid:class:hwnd id. Resolve before cache lookup.
+    $id = Window-Id $window
     $null = Assert-CapturedWindow $id $window
     return $window
   }
-  function Assert-CoordinateTarget($p) {
+  function Assert-CoordinateTarget($p, $allowOutsideWindow = $false) {
     if (-not $p.window_id) { return }
-    $id = "$($p.window_id)"
-    $window = Get-WindowById $id
+    $window = Get-WindowById $p.window_id
     if (-not $window) { throw "window id no longer resolves to the requested coordinate input target" }
+    $id = Window-Id $window
     $hwnd = Get-WindowHwnd $window
     if ($hwnd -eq [IntPtr]::Zero -or -not [WinInput]::IsWindow($hwnd)) {
       throw "window id no longer resolves to the requested coordinate input target"
@@ -1128,7 +1144,8 @@ public static class KiloOverlay {
     if (-not (Test-BoundsEqual $cap.bounds $live)) { throw "window bounds changed before coordinate input" }
     $rx = [int]$p.x - $live.x
     $ry = [int]$p.y - $live.y
-    if ($rx -lt 0 -or $ry -lt 0 -or $rx -ge $live.width -or $ry -ge $live.height) {
+    if (-not $allowOutsideWindow -and
+        ($rx -lt 0 -or $ry -lt 0 -or $rx -ge $live.width -or $ry -ge $live.height)) {
       throw "point ($rx, $ry) is outside window bounds { originX: 0, originY: 0, width: $($live.width), height: $($live.height) }"
     }
     $over = [WinInput]::RootWindowAt([int]$p.x, [int]$p.y)
@@ -1157,29 +1174,43 @@ public static class KiloOverlay {
     }
     return @{ x = [int]($r.X + $r.Width / 2); y = [int]($r.Y + $r.Height / 2) }
   }
+  function Test-ForegroundWindowTarget($hwnd) {
+    # Owned dialogs must not count as their owner. Menus and in-window editors
+    # normally share the owner's Win32 foreground root and need no reactivation.
+    $fg = [WinInput]::Foreground()
+    if ($fg -eq $hwnd) { return $true }
+    if ($fg -eq [IntPtr]::Zero) { return $false }
+    $fgRoot = [WinInput]::GetAncestor($fg, 2)
+    return $fgRoot -ne [IntPtr]::Zero -and $fgRoot -eq [WinInput]::GetAncestor($hwnd, 2)
+  }
   function Invoke-ElementClick($window, $index, $button, $count) {
     $el = Get-ElementAt $window $index
-    if ($button -eq "left" -and $count -eq 1 -and (Has-Pattern $el ([System.Windows.Automation.InvokePattern]::Pattern))) {
-      ([System.Windows.Automation.InvokePattern]$el.GetCurrentPattern(
-        [System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
-      return @{ method = "invoke"; element_index = $index }
-    }
-    $isEdit = $false
-    try { $isEdit = ($el.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit') } catch {}
-    if ($button -eq "left" -and $isEdit) {
-      try {
-        $el.SetFocus()
-        return @{ method = "focus"; element_index = $index }
-      } catch {}
+    # A click must have normal mouse semantics for every control type. UIA
+    # InvokePattern can trigger a different default action (for example open
+    # instead of select), and SetFocus can change a XAML window's geometry.
+    # Avoid activating an already-foreground owner: doing so can dismiss its
+    # popup before the click. Owned popups may extend outside the owner bounds.
+    $hwnd = Get-WindowHwnd $window
+    if (-not (Test-ForegroundWindowTarget $hwnd)) {
+      Activate-Window $window
+      Start-Sleep -Milliseconds 25
     }
     $c = Get-ElementCenter $el $index
-    Assert-CoordinateTarget @{ window_id = (Window-Id $window); x = $c.x; y = $c.y }
+    Assert-CoordinateTarget @{ window_id = (Window-Id $window); x = $c.x; y = $c.y } $true
     [WinInput]::Click($c.x, $c.y, $button, $count)
     return @{ method = "coordinate"; element_index = $index; x = $c.x; y = $c.y; cursor = [WinInput]::CursorPos() }
   }
   function Get-ElementAt($window, $index) {
-    $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-      [System.Windows.Automation.Condition]::TrueCondition)
+    $id = Window-Id $window
+    $all = $null
+    if ($script:Captured.ContainsKey($id)) {
+      $cap = $script:Captured[$id]
+      if ($cap.ContainsKey("elements")) { $all = $cap.elements }
+    }
+    if ($null -eq $all) {
+      $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    }
     if ($index -lt 0 -or $index -ge $all.Count) { throw "element_index $index out of range (window has $($all.Count) descendants)" }
     return $all[$index]
   }
@@ -1319,9 +1350,11 @@ public static class KiloOverlay {
       if (-not $window) { throw "window not found (window_id=$($p.window_id) app=$($p.app)) - call list_windows first" }
       $liveBounds = Assert-UsableWindow $window
       $wid = Window-Id $window
-      $script:Captured[$wid] = @{ windowId = $wid; hwnd = (Get-WindowHwnd $window); bounds = $liveBounds }
       $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition)
+      # Keep the exact UIA collection behind the reported indexes. Re-enumerating
+      # dynamic XAML trees can otherwise remap an index to a different control.
+      $script:Captured[$wid] = @{ windowId = $wid; hwnd = (Get-WindowHwnd $window); bounds = $liveBounds; elements = $all }
       $lines = @(); $elements = @()
       # No truncation: the full descendant list is needed when the target
       # element (e.g. a message input) sits deep in the tree.
@@ -1538,7 +1571,12 @@ public static class KiloOverlay {
           if (-not $setOk) { Start-Sleep -Milliseconds 25 }
         }
         if (-not $setOk) { throw "could not set and verify clipboard text before paste" }
-        [WinInput]::Key(17, $false); [WinInput]::Key(86, $false); [WinInput]::Key(86, $true); [WinInput]::Key(17, $true)
+        [WinInput]::Key(17, $false); [WinInput]::Key(86, $false)
+        Start-Sleep -Milliseconds 20
+        [WinInput]::Key(86, $true); [WinInput]::Key(17, $true)
+        [WinInput]::FlushForegroundInput()
+        # Chromium reads the clipboard asynchronously after its UI queue flushes.
+        Start-Sleep -Milliseconds 150
         [WinInput]::FlushForegroundInput()
       } finally {
         for ($i = 0; $i -lt 20 -and -not $restored; $i++) {
@@ -1560,7 +1598,12 @@ public static class KiloOverlay {
       Write-Result @{ ok = $true; restored_clipboard = $true }
     }
     "clipboard_read" {
-      try { $t = [System.Windows.Forms.Clipboard]::GetText() } catch { $t = "" }
+      $t = ""
+      for ($i = 0; $i -lt 5; $i++) {
+        try { $t = [System.Windows.Forms.Clipboard]::GetText() } catch { $t = "" }
+        if ($t) { break }
+        Start-Sleep -Milliseconds 50
+      }
       Write-Result @{ ok = $true; text = $(if ($t) { $t } else { "" }) }
     }
     "clipboard_write" {
@@ -1586,7 +1629,6 @@ public static class KiloOverlay {
       if ($null -ne $p.element_index) {
         Guard-Input $p.window_id
         $window = Get-CapturedWindow $p.window_id
-        Activate-Window $window
         $res = Invoke-ElementClick $window $p.element_index $btn $cnt
         $res['ok'] = $true
         Write-Result $res
@@ -1605,7 +1647,6 @@ public static class KiloOverlay {
       Guard-Input $p.window_id
       if ($null -eq $p.element_index) { throw "element_index is required" }
       $window = Get-CapturedWindow $p.window_id
-      Activate-Window $window
       $res = Invoke-ElementClick $window ([int]$p.element_index) $btn $cnt
       $res['ok'] = $true
       Write-Result $res
@@ -1617,8 +1658,12 @@ public static class KiloOverlay {
       $down = @()
       foreach ($vk in $vks) {
         [WinInput]::Key([byte]$vk, $false); $down += $vk
+        if ($vks.Count -gt 1) { Start-Sleep -Milliseconds 30 }
       }
-      for ($i = $down.Count - 1; $i -ge 0; $i--) { [WinInput]::Key([byte]$down[$i], $true) }
+      for ($i = $down.Count - 1; $i -ge 0; $i--) {
+        [WinInput]::Key([byte]$down[$i], $true)
+        if ($vks.Count -gt 1) { Start-Sleep -Milliseconds 20 }
+      }
       Write-Result @{ ok = $true; key = $p.key }
     }
     "type_text" {
@@ -1632,14 +1677,48 @@ public static class KiloOverlay {
     "set_value" {
       Guard-Input $p.window_id
       $window = Get-CapturedWindow $p.window_id
-      Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
+      $hwnd = Get-WindowHwnd $window
+      if (-not (Test-ForegroundWindowTarget $hwnd)) { Activate-Window $window }
       if (-not (Has-Pattern $el ([System.Windows.Automation.ValuePattern]::Pattern))) {
         throw "element $($p.element_index) has no ValuePattern"
       }
-      ([System.Windows.Automation.ValuePattern]$el.GetCurrentPattern(
-        [System.Windows.Automation.ValuePattern]::Pattern)).SetValue([string]$p.value)
-      Write-Result @{ ok = $true; element_index = $p.element_index }
+      $vp = [System.Windows.Automation.ValuePattern]$el.GetCurrentPattern(
+        [System.Windows.Automation.ValuePattern]::Pattern)
+      $expected = [string]$p.value
+      $normalizedExpected = $expected -replace "\r\n?", "\n"
+      $setError = $null
+      try {
+        $vp.SetValue($expected)
+        Start-Sleep -Milliseconds 60
+      } catch { $setError = $_.Exception.Message }
+      $actual = $null
+      try { $actual = $vp.Current.Value } catch {}
+      $normalizedActual = ([string]$actual) -replace "\r\n?", "\n"
+      if ($setError -or $normalizedActual -cne $normalizedExpected) {
+        if ($el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -and
+            $el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Document) {
+          throw "element $($p.element_index) did not retain the requested value"
+        }
+        # Some XAML editors reject direct writes until their native editor has
+        # focus. Clicking can rebuild the UIA tree, so keep the original pattern.
+        $c = Get-ElementCenter $el $p.element_index
+        Assert-CoordinateTarget @{ window_id = (Window-Id $window); x = $c.x; y = $c.y }
+        [WinInput]::Click($c.x, $c.y, "left", 1)
+        Start-Sleep -Milliseconds 60
+        [WinInput]::Key(17, $false); [WinInput]::Key(65, $false)
+        Start-Sleep -Milliseconds 30
+        [WinInput]::Key(65, $true); [WinInput]::Key(17, $true)
+        [WinInput]::TypeUnicode($expected)
+        [WinInput]::FlushForegroundInput()
+        Start-Sleep -Milliseconds 150
+        try { $actual = $vp.Current.Value } catch { $actual = $null }
+        $normalizedActual = ([string]$actual) -replace "\r\n?", "\n"
+        if ($normalizedActual -cne $normalizedExpected) {
+          throw "element $($p.element_index) did not retain the requested value"
+        }
+      }
+      Write-Result @{ ok = $true; element_index = $p.element_index; verified = $true }
     }
     "scroll" {
       Guard-Input $p.window_id

@@ -422,7 +422,7 @@ const TOOLS = [
   },
   {
     name: "click",
-    description: "Click an element by element_index from the LATEST get_window_state (preferred; uses InvokePattern when available, focuses Edit elements directly, otherwise clicks the element center), or by window-relative x/y coordinates (0,0 = top-left of the target window in the latest window screenshot; pass window_id or screenshotId). The target window is activated automatically. Element indexes are invalid after the tree changes - re-capture state first. After clicking, re-capture get_window_state to verify.",
+    description: "Click an element by element_index from the LATEST get_window_state (preferred; validates and clicks the element center with normal mouse semantics), or by window-relative x/y coordinates (0,0 = top-left of the target window in the latest window screenshot; pass window_id or screenshotId). The target window is activated automatically. Element indexes are invalid after the tree changes - re-capture state first. After clicking, re-capture get_window_state to verify.",
     inputSchema: {
       type: "object",
       properties: {
@@ -439,7 +439,7 @@ const TOOLS = [
   },
   {
     name: "click_element",
-    description: "Click an indexed element from the latest get_window_state. Uses InvokePattern when available, focuses Edit elements directly, otherwise validates and clicks the element center. Re-capture get_window_state afterwards.",
+    description: "Click an indexed element from the latest get_window_state. Validates and clicks the element center with normal mouse semantics. Re-capture get_window_state afterwards.",
     inputSchema: {
       type: "object",
       properties: {
@@ -491,7 +491,7 @@ const TOOLS = [
   },
   {
     name: "set_value",
-    description: "Replace the value of an editable element (element_index from the latest get_window_state) via its ValuePattern. Use instead of click+type_text when the element supports it. Re-capture state afterwards.",
+    description: "Replace and verify the value of an editable element (element_index from the latest get_window_state) via its ValuePattern, using native edit focus when needed. Use instead of click+type_text when the element supports it. Re-capture state afterwards.",
     inputSchema: {
       type: "object",
       properties: {
