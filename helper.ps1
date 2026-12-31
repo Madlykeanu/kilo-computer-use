@@ -1,29 +1,28 @@
-# Computer-use helper: UIA tree + SendInput + full-screen screenshot.
-# One action per invocation. Writes a JSON result to -OutFile. Exit 0 always;
-# failures are reported as {error: "..."} in the result file.
+# Computer-use helper: UIA tree + SendInput + screenshots, mirroring the
+# native Codex helper architecture. The server spawns this process ONCE
+# (with --parent-pid) and speaks JSON-lines over stdin/stdout: each request
+# is {id, method, params}, each response is {id, ok, ...} or {id, error}.
+# Because the process stays alive, the low-level input hooks
+# (WH_KEYBOARD_LL / WH_MOUSE_LL, src/input/interruption.rs in the native
+# helper) and the display overlay live across actions instead of being
+# re-created per call. Exit 0 always; failures are reported as
+# {id, error: "..."} on stdout.
 param(
-  [Parameter(Mandatory = $true)][string]$Action,
-  [string]$ParamsJson = "",
-  [string]$ParamsFile = "",
-  [Parameter(Mandatory = $true)][string]$OutFile,
-  [string]$ShotFile = ""
+  [int]$ParentPid = 0
 )
 
 $ErrorActionPreference = "Stop"
 
+# Set by Write-Result; the main loop serializes it as one JSON line.
+$script:LastResult = $null
+$script:Shutdown = $false
+# Per-window observation cache: windowId -> @{ windowId; hwnd; bounds }.
+# Coordinate and element input re-validates against the live window rect so
+# stale state fails with the native "call get_window_state" errors instead
+# of silently clicking the wrong place after a move/resize.
+$script:Captured = @{}
 function Write-Result($obj) {
-  # Record the post-action input tick as the new baseline, so the next
-  # invocation can tell whether the user interacted in between. Our own
-  # synthetic input advances the tick too, but it is captured here AFTER
-  # the action, so the next call only fires when the tick moved again.
-  try { Save-InputBaseline } catch {}
-  if ($script:UserInputDetected) {
-    $obj['userInputDetected'] = $true
-    try { $obj['inputIdleMs'] = [WinInput]::InputIdleMs() } catch {}
-  }
-  $json = $obj | ConvertTo-Json -Depth 6 -Compress
-  # No BOM: the Node server parses this file and a BOM breaks JSON.parse.
-  [System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+  $script:LastResult = $obj
 }
 
 try {
@@ -32,23 +31,83 @@ try {
   # P/Invoke for SendInput / mouse_event / keybd_event / window activation.
   $cs = @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 public static class WinInput {
-  [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
-  [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(int x, int y);
-  [DllImport("user32.dll")] static extern uint SendInput(uint nInputs, INPUT[] inputs, int cbSize);
-  [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
-  [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
-  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
-  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
-  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-  [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+  [DllImport("user32.dll")] public static extern IntPtr GetFocus();
+  [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
+  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] inputs, int cbSize);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookExW(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+  [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+  [DllImport("user32.dll")] public static extern bool GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+  [DllImport("user32.dll")] public static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+  [DllImport("user32.dll")] public static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+  [DllImport("user32.dll")] public static extern IntPtr TranslateMessage(ref MSG lpMsg);
+  [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventHook, WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+  [DllImport("user32.dll")] public static extern bool RegisterClassW(ref WNDCLASSEXW wc);
+  [DllImport("user32.dll")] public static extern IntPtr CreateWindowExW(int dwExStyle, string lpClassName, string lpWindowName, int dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr pvParam);
+  [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
+  [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+  [DllImport("user32.dll")] public static extern IntPtr SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+  [DllImport("user32.dll")] public static extern IntPtr FillRect(IntPtr hDC, ref RECT lprc, IntPtr hBrush);
+  [DllImport("user32.dll")] public static extern IntPtr DrawTextW(IntPtr hDC, string lpchText, int cchTextMax, ref RECT lprc, uint format);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(uint crColor);
+  [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreatePen(int fnPenStyle, int nWidth, uint crColor);
+  [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+  [DllImport("gdi32.dll")] public static extern IntPtr Rectangle(IntPtr hDC, int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern IntPtr PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+  public delegate void WinEventProc(IntPtr hWinEventHook, uint evt, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, IntPtr dwEventParam);
+  public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+  [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; public uint lPrivate; }
+  [StructLayout(LayoutKind.Sequential)] public struct WNDCLASSEXW { public uint cbSize; public uint style; public IntPtr lpfnWndProc; public int cbClsExtra; public int cbWndExtra; public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground; public string lpszMenuName; public string lpszClassName; public IntPtr hIconSm; }
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct KBDLLHOOKSTRUCT { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+  // Injection fencing: native interruption.rs drops hook events raised
+  // while an operation is fenced. Our SendInput calls bracket themselves
+  // with Begin/EndInjection; hook callbacks ignore events raised while
+  // injecting or within a short grace window after injection ends.
+  static int injecting = 0;
+  static uint injectionGraceUntil = 0;
+  public static void BeginInjection() { System.Threading.Interlocked.Increment(ref injecting); }
+  public static void EndInjection() { System.Threading.Interlocked.Decrement(ref injecting); injectionGraceUntil = (uint)Environment.TickCount + 100; }
+  public static bool InInjection() { return injecting > 0 || (uint)Environment.TickCount < injectionGraceUntil; }
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 
   const uint MOVE = 0x0001, LEFTDOWN = 0x0002, LEFTUP = 0x0004,
              RIGHTDOWN = 0x0008, RIGHTUP = 0x0010, MIDDLEDOWN = 0x0020,
@@ -99,97 +158,549 @@ public static class WinInput {
   // union member at offset 8. Explicit layout keeps Marshal.SizeOf at 40
   // (the real INPUT size on x64) so SendInput accepts cbSize; the old
   // sequential form sized to 60 and SendInput returned 0, sending nothing.
-  [StructLayout(LayoutKind.Explicit)] struct INPUT {
+  [StructLayout(LayoutKind.Explicit)] public struct INPUT {
     [FieldOffset(0)] public uint type;
     [FieldOffset(8)] public MOUSEINPUT mi;
     [FieldOffset(8)] public KEYBDINPUT ki;
     [FieldOffset(8)] public HARDWAREINPUT hi;
   }
-  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData; public uint flags; public uint buttonState; public uint time; public IntPtr extraInfo; }
-  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr extraInfo; }
-  [StructLayout(LayoutKind.Sequential)] struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
-  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData; public uint flags; public uint buttonState; public uint time; public IntPtr extraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr extraInfo; }
+  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 
-  public static void MoveTo(int x, int y) { MoveToAbsolute(x, y); }
-  public static void Click(int x, int y, string button, int count) {
-    MoveTo(x, y);
-    for (int i = 0; i < count; i++) {
-      if (button == "right") { mouse_event(RIGHTDOWN, 0, 0, 0, UIntPtr.Zero); mouse_event(RIGHTUP, 0, 0, 0, UIntPtr.Zero); }
-      else if (button == "middle") { mouse_event(MIDDLEDOWN, 0, 0, 0, UIntPtr.Zero); mouse_event(MIDDLEUP, 0, 0, 0, UIntPtr.Zero); }
-      else { mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero); mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero); }
-    }
+  public static RECT WindowRectOrThrow(IntPtr hWnd) {
+    RECT r;
+    if (!GetWindowRect(hWnd, out r)) throw new InvalidOperationException("GetWindowRect failed");
+    return r;
   }
-  public static void MouseDown(int x, int y) { MoveTo(x, y); mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero); }
-  public static void MouseUp(int x, int y) { MoveTo(x, y); mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero); }
+  public static IntPtr NormalizedRoot(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr owner = GetAncestor(hWnd, 3);
+    if (owner != IntPtr.Zero) return owner;
+    IntPtr root = GetAncestor(hWnd, 2);
+    return root != IntPtr.Zero ? root : hWnd;
+  }
+  public static IntPtr RootWindowAt(int x, int y) {
+    POINT pt; pt.X = x; pt.Y = y;
+    IntPtr h = WindowFromPoint(pt);
+    if (h == IntPtr.Zero) return IntPtr.Zero;
+    return NormalizedRoot(h);
+  }
+  // Native input synthesis verifies every SendInput call: a short count
+  // means UIPI or a blocked input desktop swallowed the event.
+  static void SendChecked(INPUT inp) {
+    uint sent = SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+    if (sent != 1) throw new InvalidOperationException("SendInput sent " + sent + " of 1 events; GetLastError=" + Marshal.GetLastWin32Error());
+  }
+  public static void MoveTo(int x, int y) { MoveToAbsolute(x, y); }
+  static void SendMouse(uint flags) {
+    INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.flags = flags;
+    SendChecked(inp);
+  }
+  public static void Click(int x, int y, string button, int count) {
+    BeginInjection();
+    try {
+      MoveTo(x, y);
+      uint down = button == "right" ? RIGHTDOWN : button == "middle" ? MIDDLEDOWN : LEFTDOWN;
+      uint up = button == "right" ? RIGHTUP : button == "middle" ? MIDDLEUP : LEFTUP;
+      for (int i = 0; i < count; i++) { SendMouse(down); SendMouse(up); }
+    } finally { EndInjection(); }
+  }
+  public static void MouseDown(int x, int y) {
+    BeginInjection();
+    try { MoveTo(x, y); SendMouse(LEFTDOWN); } finally { EndInjection(); }
+  }
+  public static void MouseUp(int x, int y) {
+    BeginInjection();
+    try { MoveTo(x, y); SendMouse(LEFTUP); } finally { EndInjection(); }
+  }
   public static void MoveRelative(int dx, int dy) {
     POINT pt; GetCursorPos(out pt);
     MoveToAbsolute(pt.X + dx, pt.Y + dy);
   }
   public static void Drag(int fromX, int fromY, int toX, int toY) {
-    MoveTo(fromX, fromY);
-    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-    for (int i = 1; i <= 10; i++) {
-      int x = fromX + (toX - fromX) * i / 10;
-      int y = fromY + (toY - fromY) * i / 10;
+    BeginInjection();
+    try {
+      MoveTo(fromX, fromY);
+      SendMouse(LEFTDOWN);
+      for (int i = 1; i <= 10; i++) {
+        int x = fromX + (toX - fromX) * i / 10;
+        int y = fromY + (toY - fromY) * i / 10;
+        MoveTo(x, y);
+      }
+      SendMouse(LEFTUP);
+    } finally { EndInjection(); }
+  }
+  public static void Wheel(int x, int y, int delta) {
+    BeginInjection();
+    try {
       MoveTo(x, y);
-    }
-    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+      INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)delta; inp.mi.flags = WHEEL;
+      SendChecked(inp);
+    } finally { EndInjection(); }
   }
-  public static void Wheel(int x, int y, int delta) { MoveTo(x, y); mouse_event(WHEEL, 0, 0, (uint)delta, UIntPtr.Zero); }
-  public static void WheelH(int x, int y, int delta) { MoveTo(x, y); mouse_event(WHEEL_H, 0, 0, (uint)delta, UIntPtr.Zero); }
-  public static void Key(byte vk, bool up) { keybd_event(vk, 0, up ? KEYUP : 0, UIntPtr.Zero); }
+  public static void WheelH(int x, int y, int delta) {
+    BeginInjection();
+    try {
+      MoveTo(x, y);
+      INPUT inp = new INPUT(); inp.type = 0; inp.mi.dx = 0; inp.mi.dy = 0; inp.mi.mouseData = (uint)delta; inp.mi.flags = WHEEL_H;
+      SendChecked(inp);
+    } finally { EndInjection(); }
+  }
+  // Native input synthesis goes through SendInput (not keybd_event);
+  // the injection fence is held across the call so the low-level hooks
+  // can tell synthetic input apart from a physical key press.
+  public static void Key(byte vk, bool up) {
+    BeginInjection();
+    try {
+      INPUT inp = new INPUT(); inp.type = 1; inp.ki.wVk = vk; inp.ki.wScan = 0; inp.ki.dwFlags = up ? KEYUP : 0;
+      SendChecked(inp);
+    } finally { EndInjection(); }
+  }
   public static void TypeUnicode(string text) {
-    foreach (char c in text) {
-      INPUT inp = new INPUT();
-      inp.type = 1; inp.ki.wVk = 0; inp.ki.wScan = c; inp.ki.dwFlags = UNICODE;
-      SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
-      inp.ki.dwFlags = UNICODE | KEYUP;
-      SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+    BeginInjection();
+    try {
+      foreach (char c in text) {
+        INPUT inp = new INPUT();
+        inp.type = 1; inp.ki.wVk = 0; inp.ki.wScan = c; inp.ki.dwFlags = UNICODE;
+        SendChecked(inp);
+        inp.ki.dwFlags = UNICODE | KEYUP;
+        SendChecked(inp);
+      }
+    } finally { EndInjection(); }
+  }
+  public static bool ForegroundMatchesTarget(IntPtr hWnd) {
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero) return false;
+    if (fg == hWnd) return true;
+    IntPtr fgRoot = GetAncestor(fg, 2);
+    if (fgRoot == IntPtr.Zero) return false;
+    IntPtr tgtRoot = GetAncestor(hWnd, 2);
+    if (tgtRoot == IntPtr.Zero) return false;
+    if (fgRoot == tgtRoot) return true;
+    IntPtr fgOwner = GetAncestor(fg, 3);
+    if (fgOwner == tgtRoot) return true;
+    IntPtr tgtOwner = GetAncestor(hWnd, 3);
+    return tgtOwner == fgRoot;
+  }
+  public static bool FocusIsUsableOnTarget(IntPtr hWnd) {
+    IntPtr focus = GetFocus();
+    if (focus == IntPtr.Zero) return false;
+    if (!IsWindow(focus) || !IsWindowVisible(focus) || !IsWindowEnabled(focus)) return false;
+    if (focus != hWnd) {
+      IntPtr root = GetAncestor(focus, 2);
+      if (root == IntPtr.Zero || root != hWnd) return false;
+    }
+    uint tgtPid = 0, focusPid = 0;
+    uint tgtThread = GetWindowThreadProcessId(hWnd, out tgtPid);
+    uint focusThread = GetWindowThreadProcessId(focus, out focusPid);
+    if (tgtThread == 0 || tgtThread != focusThread) return false;
+    return tgtPid != 0 && tgtPid == focusPid;
+  }
+  public static bool Activate(IntPtr hWnd) {
+    IntPtr fg = GetForegroundWindow();
+    uint fgPid, tgtPid;
+    uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out fgPid);
+    uint tgtThread = GetWindowThreadProcessId(hWnd, out tgtPid);
+    uint cur = GetCurrentThreadId();
+    bool a1 = fgThread != 0 && fgThread != cur && AttachThreadInput(cur, fgThread, true);
+    bool a2 = tgtThread != 0 && tgtThread != cur && AttachThreadInput(cur, tgtThread, true);
+    try {
+      if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
+      else if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, 5);
+      BringWindowToTop(hWnd);
+      SetActiveWindow(hWnd);
+      if (!FocusIsUsableOnTarget(hWnd)) SetFocus(hWnd);
+      SwitchToThisWindow(hWnd, true);
+      SetForegroundWindow(hWnd);
+      if (ForegroundMatchesTarget(hWnd)) return true;
+      SetForegroundWindow(hWnd);
+      if (!FocusIsUsableOnTarget(hWnd)) SetFocus(hWnd);
+      return ForegroundMatchesTarget(hWnd);
+    } finally {
+      if (a2) AttachThreadInput(cur, tgtThread, false);
+      if (a1) AttachThreadInput(cur, fgThread, false);
     }
   }
-  public static void Activate(IntPtr hWnd) { ShowWindow(hWnd, SW_RESTORE); SetForegroundWindow(hWnd); }
   public static IntPtr Foreground() { return GetForegroundWindow(); }
+}
+
+// Input monitor, mirroring the native helper: low-level keyboard/mouse
+// hooks (src/input/interruption.rs) installed once in a dedicated thread
+// with a message pump, plus a SetWinEventHook foreground tracker. Hook
+// callbacks record physical input attributed to the foreground window;
+// events raised while SendInput is fenced (WinInput.InInjection) are
+// dropped, so synthetic input never looks like the user intervening.
+// A physical Escape (VK_ESCAPE, 27) latches a stopped state for the turn.
+public static class InputMonitor {
+  static readonly object _lock = new object();
+  static bool _available;
+  static string _hookError = "";
+  static bool _physicalEscape;
+  static bool _anyPhysical;
+  static uint _lastPhysicalTick;
+  static readonly Dictionary<string, int> _counts = new Dictionary<string, int>();
+  static string _foregroundId = "";
+  static WinInput.LowLevelProc _kbdDelegate;
+  static WinInput.LowLevelProc _mouseDelegate;
+  static WinInput.WinEventProc _winEventDelegate;
+  static IntPtr _kbdHook;
+  static IntPtr _mouseHook;
+  static IntPtr _winEventHook;
+
+  public static void ClearAll() { lock (_lock) { _counts.Clear(); _anyPhysical = false; } }
+  public static bool Available { get { lock (_lock) { return _available; } } }
+  public static string HookError { get { lock (_lock) { return _hookError; } } }
+  public static bool HasPhysicalEscape() { lock (_lock) { return _physicalEscape; } }
+  public static bool HasUserInputForWindow(string id) {
+    if (string.IsNullOrEmpty(id)) return false;
+    lock (_lock) { int n; return _counts.TryGetValue(id, out n) && n > 0; }
+  }
+  public static bool AnyUserInput() { lock (_lock) { return _anyPhysical; } }
+  public static void ClearWindow(string id) {
+    if (string.IsNullOrEmpty(id)) return;
+    lock (_lock) { _counts.Remove(id); }
+  }
+  // input_state: report input since the last check, then clear it.
+  public static bool TakeAnyUserInput() {
+    lock (_lock) { bool r = _anyPhysical; _anyPhysical = false; _counts.Clear(); return r; }
+  }
+  public static int GetIdleMs() {
+    lock (_lock) { if (_lastPhysicalTick == 0) return -1; return (int)((uint)Environment.TickCount - _lastPhysicalTick); }
+  }
+  public static uint GetTick() { lock (_lock) { return _lastPhysicalTick; } }
+
+  public static void Install() {
+    Thread t = new Thread(Pump);
+    t.IsBackground = true;
+    t.Start();
+    // Give the hook thread a moment to install; Available stays false
+    // (monitor unavailable) if neither hook can be installed.
+    for (int i = 0; i < 50 && !Available; i++) {
+      lock (_lock) { if (_hookError != "") break; }
+      Thread.Sleep(20);
+    }
+    lock (_lock) {
+      if (!_available && _hookError == "") _hookError = "failed to receive hook thread readiness: timeout";
+    }
+  }
+  static string ForegroundId() {
+    try {
+      IntPtr h = WinInput.Foreground();
+      if (h == IntPtr.Zero) return "";
+      uint pid; WinInput.GetWindowThreadProcessId(h, out pid);
+      System.Text.StringBuilder cls = new System.Text.StringBuilder(256);
+      WinInput.GetClassNameW(h, cls, 256);
+      return pid + ":" + cls.ToString();
+    } catch { return ""; }
+  }
+  static void Record() {
+    lock (_lock) {
+      _anyPhysical = true;
+      _lastPhysicalTick = (uint)Environment.TickCount;
+      string id = _foregroundId;
+      if (!string.IsNullOrEmpty(id)) {
+        int n; _counts.TryGetValue(id, out n); _counts[id] = n + 1;
+      }
+    }
+  }
+  static IntPtr KbdProc(int nCode, IntPtr wParam, IntPtr lParam) {
+    if (nCode >= 0 && !WinInput.InInjection()) {
+      try {
+        WinInput.KBDLLHOOKSTRUCT s = (WinInput.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(WinInput.KBDLLHOOKSTRUCT));
+        if (s.vkCode == 27) { lock (_lock) { _physicalEscape = true; } }
+        Record();
+      } catch {}
+    }
+    return WinInput.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+  }
+  static IntPtr MouseProc(int nCode, IntPtr wParam, IntPtr lParam) {
+    if (nCode >= 0 && !WinInput.InInjection()) {
+      try { Record(); } catch {}
+    }
+    return WinInput.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+  }
+  static void WinEventProc(IntPtr hHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint threadId, IntPtr eventParam) {
+    if (eventType == 0x0008) { // EVENT_SYSTEM_FOREGROUND
+      string id = ForegroundId();
+      lock (_lock) { _foregroundId = id; }
+    }
+  }
+  static void Pump() {
+    try {
+      _kbdDelegate = KbdProc;
+      _mouseDelegate = MouseProc;
+      _winEventDelegate = WinEventProc;
+      _kbdHook = WinInput.SetWindowsHookExW(13, _kbdDelegate, IntPtr.Zero, 0); // WH_KEYBOARD_LL
+      if (_kbdHook == IntPtr.Zero) { lock (_lock) { _hookError = "failed to install keyboard hook"; } }
+      _mouseHook = WinInput.SetWindowsHookExW(14, _mouseDelegate, IntPtr.Zero, 0); // WH_MOUSE_LL
+      if (_mouseHook == IntPtr.Zero) { lock (_lock) { if (_hookError == "") _hookError = "failed to install mouse hook"; } }
+      if (_kbdHook == IntPtr.Zero || _mouseHook == IntPtr.Zero) {
+        lock (_lock) { _available = false; if (_hookError == "") _hookError = "failed to install keyboard hook"; }
+        return;
+      }
+      _winEventHook = WinInput.SetWinEventHook(0x0008, 0x0008, IntPtr.Zero, _winEventDelegate, 0, 0, 0);
+      if (_winEventHook == IntPtr.Zero) {
+        lock (_lock) { _available = false; _hookError = "SetWinEventHook failed"; }
+        return;
+      }
+      lock (_lock) { _available = true; _foregroundId = ForegroundId(); }
+    } catch (Exception ex) {
+      lock (_lock) { _available = false; _hookError = ex.Message; }
+      return;
+    }
+    WinInput.MSG msg;
+    while (WinInput.GetMessageW(out msg, IntPtr.Zero, 0, 0)) {
+      WinInput.TranslateMessage(ref msg);
+      WinInput.DispatchMessageW(ref msg);
+    }
+  }
+}
+
+// Display overlay, mirroring the native helper: a layered topmost window
+// over the virtual desktop (EnumDisplayMonitors union), excluded from
+// captures with SetWindowDisplayAffinity, raised with SetWindowPos.
+// It draws the blue border plus the two native overlay strings --
+// status "Kilo is using your computer" and cancel "Esc to cancel" --
+// in WM_PAINT, fading in on show and out on hide. It never takes focus
+// (WS_EX_NOACTIVATE) and mouse input passes through (WS_EX_TRANSPARENT).
+// The message-pump thread also shuts the overlay down when the input
+// monitor latches a physical Escape.
+public static class KiloOverlay {
+  static readonly object _lock = new object();
+  static bool _running;
+  static bool _registered;
+  static IntPtr _hwnd;
+  static byte _alpha = 128;
+  static WndProcDelegate _wndProc;
+  static WinInput.MonitorEnumProc _monitorProc;
+  static int _vx, _vy, _vw, _vh;
+  delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+  public static bool Showing { get { lock (_lock) { return _running; } } }
+  public static void Show() {
+    lock (_lock) {
+      if (_running) return;
+      _running = true; _alpha = 128;
+    }
+    Thread t = new Thread(Run);
+    t.IsBackground = true;
+    t.Start();
+  }
+  public static void Hide() {
+    lock (_lock) { if (!_running) return; }
+    IntPtr h;
+    lock (_lock) { h = _hwnd; }
+    if (h != IntPtr.Zero) WinInput.PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+  }
+  static bool MonitorProc(IntPtr hMonitor, IntPtr hdcMonitor, ref WinInput.RECT rect, IntPtr dwData) {
+    // (signature uses WinInput.RECT; body below unions display rects)
+    // Union of all display rects = virtual desktop bounds.
+    if (_vw == 0) { _vx = rect.Left; _vy = rect.Top; _vw = rect.Right - rect.Left; _vh = rect.Bottom - rect.Top; }
+    else {
+      int l = Math.Min(_vx, rect.Left), t = Math.Min(_vy, rect.Top);
+      int r = Math.Max(_vx + _vw, rect.Right), b = Math.Max(_vy + _vh, rect.Bottom);
+      _vx = l; _vy = t; _vw = r - l; _vh = b - t;
+    }
+    return true;
+  }
+  static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
+    if (msg == 0x000F) { Paint(hWnd); return IntPtr.Zero; } // WM_PAINT
+    if (msg == 0x0010) { WinInput.DestroyWindow(hWnd); return IntPtr.Zero; } // WM_CLOSE
+    return IntPtr.Zero;
+  }
+  static void Paint(IntPtr hWnd) {
+    try {
+      IntPtr dc = WinInput.GetDC(hWnd);
+      if (dc == IntPtr.Zero) return;
+      int w = _vw, h = _vh;
+      WinInput.RECT banner = new WinInput.RECT { Left = 0, Top = 0, Right = w, Bottom = 36 };
+      IntPtr brush = WinInput.CreateSolidBrush(0x00D78800); // 0,120,215 (BGR)
+      WinInput.FillRect(dc, ref banner, brush);
+      WinInput.RECT status = new WinInput.RECT { Left = 12, Top = 4, Right = w / 2, Bottom = 32 };
+      WinInput.DrawTextW(dc, "Kilo is using your computer", -1, ref status, 0x00000001 | 0x00000020 | 0x00000080);
+      WinInput.RECT cancel = new WinInput.RECT { Left = w / 2, Top = 4, Right = w - 12, Bottom = 32 };
+      WinInput.DrawTextW(dc, "Esc to cancel", -1, ref cancel, 0x00000002 | 0x00000020 | 0x00000080);
+      WinInput.DeleteObject(brush);
+      IntPtr pen = WinInput.CreatePen(0, 4, 0x00D78800);
+      IntPtr oldPen = WinInput.SelectObject(dc, pen);
+      WinInput.Rectangle(dc, 0, 0, w - 1, h - 1);
+      WinInput.SelectObject(dc, oldPen);
+      WinInput.DeleteObject(pen);
+      WinInput.ReleaseDC(hWnd, dc);
+    } catch {}
+  }
+  static void Run() {
+    try {
+      _monitorProc = MonitorProc;
+      WinInput.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _monitorProc, IntPtr.Zero);
+      if (_vw <= 0) { _vx = WinInput.VirtualX(); _vy = WinInput.VirtualY(); _vw = 1920; _vh = 1080; }
+      if (!_registered) {
+        WinInput.WNDCLASSEXW wc = new WinInput.WNDCLASSEXW();
+        wc.cbSize = (uint)Marshal.SizeOf(typeof(WinInput.WNDCLASSEXW));
+        _wndProc = WndProc;
+        wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc);
+        wc.hInstance = IntPtr.Zero;
+        wc.lpszClassName = "KiloComputerUseDisplayOverlay";
+        if (WinInput.RegisterClassW(ref wc)) _registered = true;
+      }
+      int exStyle = unchecked((int)(0x00080000 | 0x00000020 | 0x08000000 | 0x00000080));
+      _hwnd = WinInput.CreateWindowExW(exStyle, "KiloComputerUseDisplayOverlay", "",
+        unchecked((int)0x80000000), _vx, _vy, _vw, _vh, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+      if (_hwnd == IntPtr.Zero) { lock (_lock) { _running = false; } return; }
+      WinInput.SetLayeredWindowAttributes(_hwnd, 0, _alpha, 2); // LWA_ALPHA
+      WinInput.SetWindowDisplayAffinity(_hwnd, 1); // WDA_EXCLUDEFROMCAPTURE
+      WinInput.SetWindowPos(_hwnd, new IntPtr(-1), _vx, _vy, _vw, _vh, 0x0020); // HWND_TOPMOST, SWP_FRAMECHANGED
+      WinInput.MSG msg;
+      while (true) {
+        bool got = WinInput.PeekMessageW(out msg, _hwnd, 0, 0, 1);
+        if (got) { WinInput.TranslateMessage(ref msg); WinInput.DispatchMessageW(ref msg); }
+        if (InputMonitor.HasPhysicalEscape()) break;
+        if (_alpha < 255) { _alpha = (byte)Math.Min(255, _alpha + 32); WinInput.SetLayeredWindowAttributes(_hwnd, 0, _alpha, 2); WinInput.PostMessageW(_hwnd, 0x000F, IntPtr.Zero, IntPtr.Zero); }
+        Thread.Sleep(100);
+        if (_hwnd == IntPtr.Zero) break;
+      }
+      if (_hwnd != IntPtr.Zero) WinInput.DestroyWindow(_hwnd);
+      _hwnd = IntPtr.Zero;
+    } catch {
+      lock (_lock) { _running = false; }
+    } finally {
+      lock (_lock) { _running = false; _hwnd = IntPtr.Zero; }
+    }
+  }
 }
 '@
   Add-Type -TypeDefinition $cs -Language CSharp
 
-  if ($ParamsFile -and (Test-Path $ParamsFile)) {
-    $p = Get-Content $ParamsFile -Raw | ConvertFrom-Json
-  } else {
-    $p = $ParamsJson | ConvertFrom-Json
-  }
-  # User-input detection across helper invocations. The helper is spawned
-  # fresh per tool call, so the last-seen input tick is kept in a baseline
-  # file in TEMP. If the current tick differs from the stored one, the user
-  # pressed a key or moved/clicked with the mouse since the previous call
-  # (synthetic input from the previous action is already in the baseline,
-  # because Write-Result refreshes it after every action).
-  $script:UserInputDetected = $false
-  $script:InputBaselineFile = [System.IO.Path]::Combine($env:TEMP, "cu-input-baseline.json")
-  function Get-InputBaseline {
-    try {
-      if (Test-Path $script:InputBaselineFile) {
-        $parsed = Get-Content $script:InputBaselineFile -Raw | ConvertFrom-Json
-        if ($parsed.tick) { return [uint32]$parsed.tick }
-      }
-    } catch {}
-    return $null
-  }
-  function Save-InputBaseline {
-    try {
-      $tick = [WinInput]::LastInputTick()
-      [System.IO.File]::WriteAllText($script:InputBaselineFile,
-        ('{"tick":' + $tick + '}'), (New-Object System.Text.UTF8Encoding($false)))
-    } catch {}
-  }
-  function Test-UserInputSinceLastCall {
-    $prev = Get-InputBaseline
-    if ($null -eq $prev) { return $false }
-    return ([WinInput]::LastInputTick() -ne $prev)
-  }
-  $script:UserInputDetected = Test-UserInputSinceLastCall
+  # Persistent process: install the low-level input hooks ONCE. They live
+  # for the lifetime of the helper (as in the native helper), so user-input
+  # detection and physical-Escape latching survive across tool calls with
+  # no per-call polling.
+  [InputMonitor]::Install()
+  if ($ParentPid -gt 0) { $script:ParentPid = $ParentPid }
 
   $root = [System.Windows.Automation.AutomationElement]::RootElement
+
+  # Native key-alias table, extracted from codex-computer-use.exe: the
+  # uppercase token list maps every accepted key name to a Windows VK.
+  $script:VkMap = @{
+    "a"=0x41; "b"=0x42; "c"=0x43; "d"=0x44; "e"=0x45; "f"=0x46; "g"=0x47; "h"=0x48; "i"=0x49; "j"=0x4A;
+    "k"=0x4B; "l"=0x4C; "m"=0x4D; "n"=0x4E; "o"=0x4F; "p"=0x50; "q"=0x51; "r"=0x52; "s"=0x53; "t"=0x54;
+    "u"=0x55; "v"=0x56; "w"=0x57; "x"=0x58; "y"=0x59; "z"=0x5A;
+    "0"=0x30; "1"=0x31; "2"=0x32; "3"=0x33; "4"=0x34; "5"=0x35; "6"=0x36; "7"=0x37; "8"=0x38; "9"=0x39;
+    "f1"=0x70; "f2"=0x71; "f3"=0x72; "f4"=0x73; "f5"=0x74; "f6"=0x75; "f7"=0x76; "f8"=0x77;
+    "f9"=0x78; "f10"=0x79; "f11"=0x7A; "f12"=0x7B; "f13"=0x7C; "f14"=0x7D; "f15"=0x7E; "f16"=0x7F;
+    "f17"=0x80; "f18"=0x81; "f19"=0x82; "f20"=0x83;
+    "control"=0x11; "ctrl"=0x11; "control_l"=0xA2; "ctrl_l"=0xA2; "control_r"=0xA3; "ctrl_r"=0xA3;
+    "shift"=0x10; "shift_l"=0xA0; "shift_r"=0xA1;
+    "alt"=0x12; "option"=0x12; "alt_l"=0xA4; "option_l"=0xA4; "alt_r"=0xA5; "option_r"=0xA5;
+    "win"=0x5B; "windows"=0x5B; "meta"=0x5B; "command"=0x5B; "cmd"=0x5B; "super"=0x5B; "os"=0x5B;
+    "win_l"=0x5B; "windows_l"=0x5B; "meta_l"=0x5B; "command_l"=0x5B; "cmd_l"=0x5B; "super_l"=0x5B; "os_l"=0x5B;
+    "win_r"=0x5C; "windows_r"=0x5C; "meta_r"=0x5C; "command_r"=0x5C; "cmd_r"=0x5C; "super_r"=0x5C; "os_r"=0x5C;
+    "enter"=0x0D; "ret"=0x0D; "return"=0x0D; "linefeed"=0x0D; "kp_enter"=0x0D; "numpad_enter"=0x0D;
+    "numpadent"=0x0D; "num_enter"=0x0D; "nument"=0x0D;
+    "tab"=0x09; "clear"=0x0C; "space"=0x20; "esc"=0x1B; "escape"=0x1B; "backspace"=0x08;
+    "delete"=0x2E; "del"=0x2E; "insert"=0x2D; "home"=0x24; "begin"=0x24; "end"=0x23;
+    "prior"=0x21; "pageup"=0x21; "page_up"=0x21; "next"=0x22; "pagedown"=0x22; "page_down"=0x22;
+    "up"=0x26; "arrowup"=0x26; "down"=0x28; "arrowdown"=0x28; "left"=0x25; "arrowleft"=0x25;
+    "right"=0x27; "arrowright"=0x27;
+    "menu"=0x12; "help"=0x2F; "select"=0x29; "print"=0x2A; "sys_req"=0x2C; "execute"=0x2B;
+    "cancel"=0x03; "break"=0x13; "pause"=0x13; "mode_switch"=0x15; "script_switch"=0x16;
+    "scroll_lock"=0x91; "num_lock"=0x90; "caps_lock"=0x14; "shift_lock"=0xA0;
+    "kp_delete"=0x2E; "numpad_delete"=0x2E; "numpaddelet"=0x2E; "num_delete"=0x2E; "numdelet"=0x2E;
+    "plus"=0xBB; "equal"=0xBB; "equals"=0xBB;
+    "minus"=0xBD; "hyphen"=0xBD; "underscore"=0xBD;
+    "comma"=0xBC; "less"=0xBC;
+    "period"=0xBE; "dot"=0xBE; "full_stop"=0xBE; "greater"=0xBE;
+    "slash"=0xBF; "forward_slash"=0xBF; "question"=0xBF;
+    "semicolon"=0xBA; "colon"=0xBA;
+    "apostrophe"=0xDE; "quote"=0xDE; "single_quote"=0xDE; "double_quote"=0xDE;
+    "grave"=0xC0; "backtick"=0xC0; "tilde"=0xC0;
+    "left_bracket"=0xDB; "bracket_left"=0xDB; "open_bracket"=0xDB; "bracketleft"=0xDB;
+    "left_brace"=0xDB; "brace_left"=0xDB; "open_brace"=0xDB; "braceleft"=0xDB; "left_curly_bracket"=0xDB;
+    "right_bracket"=0xDD; "bracket_right"=0xDD; "close_bracket"=0xDD; "bracketright"=0xDD;
+    "right_brace"=0xDD; "brace_right"=0xDD; "close_brace"=0xDD; "braceright"=0xDD; "right_curly_bracket"=0xDD;
+    "backslash"=0xDC; "back_slash"=0xDC; "bar"=0xDC; "pipe"=0xDC;
+    "kp_equal"=0xBB; "numpad_equal"=0xBB; "numpadequal"=0xBB; "num_equal"=0xBB; "numequal"=0xBB;
+    "kp_multiply"=0x6A; "kp_star"=0x6A; "numpad_multiply"=0x6A; "numpadmultiply"=0x6A; "numpad_star"=0x6A;
+    "numpadstar"=0x6A; "num_multiply"=0x6A; "nummultiply"=0x6A;
+    "kp_add"=0x6B; "kp_plus"=0x6B; "numpad_add"=0x6B; "numpadadd"=0x6B; "numpad_plus"=0x6B; "numpadplus"=0x6B;
+    "num_add"=0x6B; "numadd"=0x6B;
+    "kp_subtract"=0x6D; "kp_minus"=0x6D; "numpad_subtract"=0x6D; "numpadsubtract"=0x6D; "numpad_minus"=0x6D;
+    "numpadminus"=0x6D; "num_subtract"=0x6D; "numsubtract"=0x6D;
+    "kp_decimal"=0x6E; "kp_period"=0x6E; "kp_dot"=0x6E; "numpad_decimal"=0x6E; "numpaddecimal"=0x6E;
+    "numpad_period"=0x6E; "numpadperiod"=0x6E; "numpad_dot"=0x6E; "numpaddot"=0x6E;
+    "kp_divide"=0x6F; "kp_slash"=0x6F; "numpad_divide"=0x6F; "numpaddivid"=0x6F; "numpad_slash"=0x6F;
+    "numpadslash"=0x6F; "num_divide"=0x6F; "numdivide"=0x6F;
+    "kp_0"=0x60; "kp_1"=0x61; "kp_2"=0x62; "kp_3"=0x63; "kp_4"=0x64; "kp_5"=0x65; "kp_6"=0x66;
+    "kp_7"=0x67; "kp_8"=0x68; "kp_9"=0x69;
+    "numpad_0"=0x60; "numpad_1"=0x61; "numpad_2"=0x62; "numpad_3"=0x63; "numpad_4"=0x64; "numpad_5"=0x65;
+    "numpad_6"=0x66; "numpad_7"=0x67; "numpad_8"=0x68; "numpad_9"=0x69;
+    "num_0"=0x60; "num_1"=0x61; "num_2"=0x62; "num_3"=0x63; "num_4"=0x64; "num_5"=0x65; "num_6"=0x66;
+    "num_7"=0x67; "num_8"=0x68; "num_9"=0x69
+  }
+
+  function Get-KeyVk($name) {
+    if ($null -eq $name) { throw "key is required" }
+    $k = ([string]$name).Trim().ToLowerInvariant()
+    if ($k -eq "") { throw "key is required" }
+    if ($script:VkMap.ContainsKey($k)) { return [int]$script:VkMap[$k] }
+    throw "unsupported key: $name"
+  }
+  function Get-ChordVks($key) {
+    if ($null -eq $key) { throw "key is required" }
+    $s = [string]$key
+    if ($s.Trim() -eq "") { throw "key is required" }
+    $vks = @()
+    foreach ($part in ($s -split '\+')) {
+      $name = $part.Trim()
+      if ($name -eq "") { continue }
+      $vks += Get-KeyVk $name
+    }
+    if ($vks.Count -eq 0) { throw "key is required" }
+    return $vks
+  }
+  function Get-MouseButton($b) {
+    if ($null -eq $b -or "$b".Trim() -eq "") { return "left" }
+    switch ("$b".Trim().ToLowerInvariant()) {
+      "l" { return "left" }
+      "left" { return "left" }
+      "r" { return "right" }
+      "right" { return "right" }
+      "m" { return "middle" }
+      "middle" { return "middle" }
+      default { throw "unsupported mouse_button: $b" }
+    }
+  }
+  function Get-ClickCount($c) {
+    if ($null -eq $c) { return 1 }
+    $v = 0
+    if (-not [int]::TryParse([string]$c, [ref]$v)) { throw "click_count must be >= 1" }
+    if ($v -lt 1) { throw "click_count must be >= 1" }
+    return $v
+  }
+  function Get-ScrollDirection($d) {
+    if ($null -eq $d) { throw "unsupported scroll direction: " }
+    switch ("$d".Trim().ToLowerInvariant()) {
+      "up" { return "up" }
+      "u" { return "up" }
+      "down" { return "down" }
+      "d" { return "down" }
+      "left" { return "left" }
+      "l" { return "left" }
+      "right" { return "right" }
+      "r" { return "right" }
+      default { throw "unsupported scroll direction: $d" }
+    }
+  }
+  function Get-ScrollPages($p) {
+    if ($null -eq $p) { return 1.0 }
+    $v = 0.0
+    try { $v = [double]$p } catch { throw "pages must be a finite number > 0" }
+    if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -le 0) { throw "pages must be a finite number > 0" }
+    return $v
+  }
 
   function Get-TopWindows {
     return $root.FindAll([System.Windows.Automation.TreeScope]::Children,
@@ -197,9 +708,12 @@ public static class WinInput {
   }
   function Get-WindowById($id) {
     # id is "pid:class" (unique per window) or a bare pid (first match).
-    $targetPid = [int]($id -split ':')[0]
+    if ([string]::IsNullOrWhiteSpace("$id")) { throw "window id is required" }
+    $parts = "$id" -split ':', 2
+    $targetPid = 0
+    if (-not [int]::TryParse($parts[0], [ref]$targetPid)) { return $null }
     $targetClass = $null
-    if ("$id" -match ':') { $targetClass = ($id -split ':', 2)[1] }
+    if ($parts.Count -gt 1) { $targetClass = $parts[1] }
     foreach ($w in (Get-TopWindows)) {
       if ($w.Current.ProcessId -ne $targetPid) { continue }
       if ($targetClass -and $w.Current.ClassName -ne $targetClass) { continue }
@@ -214,6 +728,126 @@ public static class WinInput {
     }
     return $null
   }
+  function Get-WindowHwnd($window) {
+    if (-not $window) { return [IntPtr]::Zero }
+    try {
+      $h = $window.Current.NativeWindowHandle
+      if (-not $h -or $h -eq 0) { return [IntPtr]::Zero }
+      return [IntPtr]$h
+    } catch { return [IntPtr]::Zero }
+  }
+  function Get-LiveBounds($hwnd) {
+    $r = [WinInput]::WindowRectOrThrow($hwnd)
+    return @{ x = [int]$r.Left; y = [int]$r.Top; width = [int]($r.Right - $r.Left); height = [int]($r.Bottom - $r.Top) }
+  }
+  function Test-BoundsEqual($a, $b) {
+    if (-not $a -or -not $b) { return $false }
+    return ([int]$a.x -eq [int]$b.x -and [int]$a.y -eq [int]$b.y -and
+            [int]$a.width -eq [int]$b.width -and [int]$a.height -eq [int]$b.height)
+  }
+  function Assert-UsableWindow($window) {
+    $hwnd = Get-WindowHwnd $window
+    if ($hwnd -eq [IntPtr]::Zero -or -not [WinInput]::IsWindow($hwnd)) { throw "window is not a usable app window" }
+    if ([WinInput]::IsIconic($hwnd)) {
+      throw "window is minimized; call activate_window, refresh with get_window, then retry get_window_state"
+    }
+    if (-not [WinInput]::IsWindowVisible($hwnd)) { throw "window has invalid bounds or is not visible" }
+    $b = Get-LiveBounds $hwnd
+    if ($b.width -le 0 -or $b.height -le 0) { throw "window has invalid bounds or is not visible" }
+    return $b
+  }
+  function Assert-CapturedWindow($windowId, $window) {
+    $id = "$windowId"
+    if (-not $script:Captured.ContainsKey($id)) { throw "call get_window_state before using this window" }
+    $cap = $script:Captured[$id]
+    $hwnd = Get-WindowHwnd $window
+    if ($hwnd -eq [IntPtr]::Zero -or -not [WinInput]::IsWindow($cap.hwnd) -or $cap.hwnd -ne $hwnd) {
+      throw "window changed; call get_window_state before using this window"
+    }
+    if ([WinInput]::IsIconic($hwnd)) {
+      throw "window is minimized; call activate_window, refresh with get_window, then retry get_window_state"
+    }
+    $live = Get-LiveBounds $hwnd
+    if (-not (Test-BoundsEqual $cap.bounds $live)) {
+      throw "window bounds changed; call get_window_state before using this window"
+    }
+    return $cap
+  }
+  function Get-CapturedWindow($windowId) {
+    if ([string]::IsNullOrWhiteSpace("$windowId")) { throw "window id is required" }
+    $id = "$windowId"
+    if (-not $script:Captured.ContainsKey($id)) { throw "call get_window_state before using this window" }
+    $window = Get-WindowById $id
+    if (-not $window) { throw "window changed; call get_window_state before using this window" }
+    $null = Assert-CapturedWindow $id $window
+    return $window
+  }
+  function Assert-CoordinateTarget($p) {
+    if (-not $p.window_id) { return }
+    $id = "$($p.window_id)"
+    $window = Get-WindowById $id
+    if (-not $window) { throw "window id no longer resolves to the requested coordinate input target" }
+    $hwnd = Get-WindowHwnd $window
+    if ($hwnd -eq [IntPtr]::Zero -or -not [WinInput]::IsWindow($hwnd)) {
+      throw "window id no longer resolves to the requested coordinate input target"
+    }
+    if (-not $script:Captured.ContainsKey($id)) { throw "call get_window_state before using this window" }
+    $cap = $script:Captured[$id]
+    if ($cap.hwnd -ne $hwnd) { throw "window changed before coordinate input" }
+    if ([WinInput]::IsIconic($hwnd)) { throw "read restored window bounds before coordinate input" }
+    $live = Get-LiveBounds $hwnd
+    if (-not (Test-BoundsEqual $cap.bounds $live)) { throw "window bounds changed before coordinate input" }
+    $rx = [int]$p.x - $live.x
+    $ry = [int]$p.y - $live.y
+    if ($rx -lt 0 -or $ry -lt 0 -or $rx -ge $live.width -or $ry -ge $live.height) {
+      throw "point ($rx, $ry) is outside window bounds { originX: 0, originY: 0, width: $($live.width), height: $($live.height) }"
+    }
+    $over = [WinInput]::RootWindowAt([int]$p.x, [int]$p.y)
+    $target = [WinInput]::NormalizedRoot($hwnd)
+    if ($over -ne $target) {
+      throw "point ($([int]$p.x), $([int]$p.y)) is over $($over.ToInt64()), not target window $($target.ToInt64()); activate the target or take a fresh screenshot before retrying"
+    }
+  }
+  function Prepare-CoordinateInput($p) {
+    if (-not $p.window_id) { return $null }
+    $window = Get-WindowById $p.window_id
+    if (-not $window) { throw "window id no longer resolves to the requested coordinate input target" }
+    Activate-Window $window
+    Start-Sleep -Milliseconds 25
+    Assert-CoordinateTarget $p
+    return $window
+  }
+  function Get-ElementCenter($el, $index) {
+    $r = $el.Current.BoundingRectangle
+    if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or
+        [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y) -or
+        [double]::IsNaN($r.Width) -or [double]::IsNaN($r.Height) -or
+        [double]::IsNaN($r.X) -or [double]::IsNaN($r.Y) -or
+        $r.Width -le 0 -or $r.Height -le 0) {
+      throw "element $index has no cached bounds"
+    }
+    return @{ x = [int]($r.X + $r.Width / 2); y = [int]($r.Y + $r.Height / 2) }
+  }
+  function Invoke-ElementClick($window, $index, $button, $count) {
+    $el = Get-ElementAt $window $index
+    if ($button -eq "left" -and $count -eq 1 -and (Has-Pattern $el ([System.Windows.Automation.InvokePattern]::Pattern))) {
+      ([System.Windows.Automation.InvokePattern]$el.GetCurrentPattern(
+        [System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+      return @{ method = "invoke"; element_index = $index }
+    }
+    $isEdit = $false
+    try { $isEdit = ($el.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit') } catch {}
+    if ($button -eq "left" -and $isEdit) {
+      try {
+        $el.SetFocus()
+        return @{ method = "focus"; element_index = $index }
+      } catch {}
+    }
+    $c = Get-ElementCenter $el $index
+    Assert-CoordinateTarget @{ window_id = (Window-Id $window); x = $c.x; y = $c.y }
+    [WinInput]::Click($c.x, $c.y, $button, $count)
+    return @{ method = "coordinate"; element_index = $index; x = $c.x; y = $c.y; cursor = [WinInput]::CursorPos() }
+  }
   function Get-ElementAt($window, $index) {
     $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
       [System.Windows.Automation.Condition]::TrueCondition)
@@ -225,6 +859,7 @@ public static class WinInput {
     # desktop screenshot. Origin may be negative on multi-display setups;
     # callers convert screenshot-relative points by adding originX/originY.
     $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    if ($vs.Width -le 0 -or $vs.Height -le 0) { throw "virtual screen size is invalid" }
     $bmp = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height)
     $gfx = [System.Drawing.Graphics]::FromImage($bmp)
     $gfx.CopyFromScreen($vs.Location, [System.Drawing.Point]::Empty, $vs.Size,
@@ -234,30 +869,21 @@ public static class WinInput {
     $bmp.Dispose()
     return @{ width = $vs.Width; height = $vs.Height; originX = $vs.X; originY = $vs.Y }
   }
-  function Save-WindowScreenshot($path, $window) {
-    # Bounded screenshot: crop only the target window's bounding rectangle.
-    # Origin is the window's top-left in virtual-screen pixels, so callers
-    # convert window-relative points by adding originX/originY. This stays
-    # valid across multi-display layouts because the window bounds are
-    # already in virtual-screen coordinates.
-    $r = $window.Current.BoundingRectangle
-    # UIA reports Empty bounds as Infinity for minimized / not-yet-laid-out
-    # windows; guard before [int] conversion (which throws on Infinity).
-    if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or
-        [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y)) { return $null }
-    if ($r.Width -le 0 -or $r.Height -le 0) { return $null }
-    $bmp = New-Object System.Drawing.Bitmap([int]$r.Width, [int]$r.Height)
+  function Save-WindowScreenshot($path, $bounds) {
+    # Bounded screenshot: crop only the target window's Win32 bounding
+    # rectangle. The origin is the window's top-left in virtual-screen
+    # pixels and matches the bounds validated by Get-LiveBounds.
+    if (-not $bounds -or $bounds.width -le 0 -or $bounds.height -le 0) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap([int]$bounds.width, [int]$bounds.height)
     $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-    # BoundingRectangle.Location/Size are System.Windows types, not
-    # System.Drawing types - convert explicitly or CopyFromScreen throws.
-    $src = New-Object System.Drawing.Point([int]$r.X, [int]$r.Y)
-    $sz = New-Object System.Drawing.Size([int]$r.Width, [int]$r.Height)
+    $src = New-Object System.Drawing.Point([int]$bounds.x, [int]$bounds.y)
+    $sz = New-Object System.Drawing.Size([int]$bounds.width, [int]$bounds.height)
     $gfx.CopyFromScreen($src, [System.Drawing.Point]::Empty, $sz,
       [System.Drawing.CopyPixelOperation]::SourceCopy)
     $gfx.Dispose()
     $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
-    return @{ width = [int]$r.Width; height = [int]$r.Height; originX = [int]$r.X; originY = [int]$r.Y }
+    return @{ width = [int]$bounds.width; height = [int]$bounds.height; originX = [int]$bounds.x; originY = [int]$bounds.y }
   }
   function Window-Bounds($window) {
     $r = $window.Current.BoundingRectangle
@@ -273,7 +899,12 @@ public static class WinInput {
     # never depend on whatever happened to be foreground.
     if (-not $window) { return }
     $h = $window.Current.NativeWindowHandle
-    if ($h -and $h -ne 0) { [WinInput]::Activate([IntPtr]$h) }
+    if ($h -and $h -ne 0) {
+      $ok = [WinInput]::Activate([IntPtr]$h)
+      if (-not $ok) {
+        throw "WINDOWS_ACTIVATION_FAILED: target window $([IntPtr]$h) did not become foreground"
+      }
+    }
   }
   function Activate-ById($window_id) {
     $window = Get-WindowById $window_id
@@ -281,16 +912,37 @@ public static class WinInput {
     Activate-Window $window
     return $window
   }
-  function Check-Escape {
-    if ([WinInput]::EscapePressed()) {
-      throw "Kilo Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
+  # Guard before any input action, mirroring the native helper: if the
+  # hook monitor is unavailable the action cannot proceed; a latched
+  # physical Escape stops the turn with the native message; physical
+  # input attributed to the target window (per-window hook counts) blocks
+  # until the model re-observes with get_window_state.
+  function Guard-Input($windowId) {
+    if (-not [InputMonitor]::Available) {
+      $hookErr = [InputMonitor]::HookError
+      if ($hookErr) { throw "computer-use user interruption monitor unavailable: $hookErr" }
+      throw "user input monitor unavailable; guarded input cannot continue"
+    }
+    if ([InputMonitor]::HasPhysicalEscape()) {
+      throw "Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
+    }
+    if ($windowId -and [InputMonitor]::HasUserInputForWindow("$windowId")) {
+      throw "user input was detected in this window; call get_window_state before continuing"
+    }
+    if (-not $windowId -and [InputMonitor]::AnyUserInput()) {
+      throw "user input was detected in this window; call get_window_state before continuing"
     }
   }
+  function Check-Escape { Guard-Input $null }
   function Has-Pattern($el, $pattern) {
     try { $null = $el.GetCurrentPattern($pattern); return $true } catch { return $false }
   }
 
-  switch ($Action) {
+  function Invoke-Action($method, $params) {
+    $p = $params
+    $ShotFile = Join-Path $env:TEMP "cu-shot-$([Guid]::NewGuid().ToString('N')).png"
+    $script:LastResult = $null
+    switch ($method) {
     "list_windows" {
       $wins = @()
       foreach ($w in (Get-TopWindows)) {
@@ -300,7 +952,6 @@ public static class WinInput {
       Write-Result @{ ok = $true; windows = $wins }
     }
     "list_apps" {
-      Check-Escape
       $byPid = @{}
       foreach ($w in (Get-TopWindows)) {
         $procName = "unknown"
@@ -315,7 +966,6 @@ public static class WinInput {
       Write-Result @{ ok = $true; apps = @($byPid.Values) }
     }
     "get_window" {
-      Check-Escape
       $window = Get-WindowById $p.window_id
       if (-not $window) { throw "window not found (window_id=$($p.window_id)) - call list_windows first" }
       $procName = "unknown"
@@ -323,11 +973,17 @@ public static class WinInput {
       Write-Result @{ ok = $true; window = @{ id = (Window-Id $window); app = $procName; title = $window.Current.Name; bounds = (Window-Bounds $window) } }
     }
     "get_window_state" {
-      Check-Escape
+      if (-not $p.include_screenshot -and -not $p.include_text) {
+        throw "get_window_state must request include_text, include_screenshot, or both"
+      }
+      if (-not $p.window_id -and -not $p.app) { throw "window id is required" }
       $window = $null
       if ($p.window_id) { $window = Get-WindowById $p.window_id }
       if (-not $window -and $p.app) { $window = Get-WindowByName $p.app }
       if (-not $window) { throw "window not found (window_id=$($p.window_id) app=$($p.app)) - call list_windows first" }
+      $liveBounds = Assert-UsableWindow $window
+      $wid = Window-Id $window
+      $script:Captured[$wid] = @{ windowId = $wid; hwnd = (Get-WindowHwnd $window); bounds = $liveBounds }
       $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition)
       $lines = @(); $elements = @()
@@ -343,79 +999,76 @@ public static class WinInput {
                         class = $e.Current.ClassName; bounds = "$($e.Current.BoundingRectangle)"; invoke = $inv; value = $val }
       }
       $shot = $null
-      if ($p.include_screenshot -and $ShotFile) { $shot = Save-WindowScreenshot $ShotFile $window }
+      if ($p.include_screenshot -and $ShotFile) {
+        $shot = Save-WindowScreenshot $ShotFile $liveBounds
+        if ($shot) {
+          try { $shot['base64'] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($ShotFile)) } catch {}
+          Remove-Item $ShotFile -Force -ErrorAction SilentlyContinue
+        }
+      }
+      # Observation resets the per-window user-input baseline, as in the
+      # native helper: the next guarded action for this window starts clean.
+      [InputMonitor]::ClearWindow($wid)
       $focused = $null
       try { $f = [System.Windows.Automation.AutomationElement]::FocusedElement
             $focused = "$($f.Current.ControlType.ProgrammaticName) '$($f.Current.Name)'" } catch {}
       Write-Result @{ ok = $true
-        window = @{ id = (Window-Id $window); name = $window.Current.Name; class = $window.Current.ClassName; bounds = (Window-Bounds $window) }
+        window = @{ id = $wid; name = $window.Current.Name; class = $window.Current.ClassName; bounds = $liveBounds }
         element_count = $all.Count; truncated = $false
         tree = ($lines -join "`n"); elements = $elements
         focused_element = $focused
         screenshot = $shot }
     }
     "get_screenshot" {
-      Check-Escape
       if (-not $ShotFile) { throw "no ShotFile supplied" }
       $shot = Save-Screenshot $ShotFile
+      if ($shot) {
+        try { $shot['base64'] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($ShotFile)) } catch {}
+        Remove-Item $ShotFile -Force -ErrorAction SilentlyContinue
+      }
+      # Full-desktop observation clears all per-window baselines.
+      [InputMonitor]::ClearAll()
       Write-Result @{ ok = $true; screenshot = $shot }
     }
     "move" {
-      Check-Escape
-      if ($p.window_id) { $null = Activate-ById $p.window_id }
+      Guard-Input $p.window_id
+      $null = Prepare-CoordinateInput $p
       [WinInput]::MoveTo([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
     "mouse_down" {
-      Check-Escape
-      if ($p.window_id) { $null = Activate-ById $p.window_id }
+      Guard-Input $p.window_id
+      $null = Prepare-CoordinateInput $p
       [WinInput]::MouseDown([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
     "mouse_up" {
-      Check-Escape
-      if ($p.window_id) { $null = Activate-ById $p.window_id }
+      Guard-Input $p.window_id
+      $null = Prepare-CoordinateInput $p
       [WinInput]::MouseUp([int]$p.x, [int]$p.y)
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
     }
     "move_relative" {
-      Check-Escape
+      Guard-Input $p.window_id
       [WinInput]::MoveRelative([int]$p.dx, [int]$p.dy)
       Write-Result @{ ok = $true; dx = $p.dx; dy = $p.dy; cursor = [WinInput]::CursorPos() }
     }
     "key_down" {
-      Check-Escape
+      Guard-Input $p.window_id
       if ($p.window_id) { $null = Activate-ById $p.window_id }
-      $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
-      $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
-                  "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
-                  space=32; return=13; tab=9; escape=27; backspace=8; delete=46; home=36; end=35; pageup=33; pagedown=34; up=38; down=40; left=37; right=39;
-                  control=17; ctrl=17; alt=18; shift=16; super=91; win=91 }
-      foreach ($part in $chord) {
-        $key = $part.ToLower()
-        if (-not $vkMap.ContainsKey($key)) { throw "unknown key '$part' in chord '$($p.key)'" }
-        [WinInput]::Key([byte]$vkMap[$key], $false)
-      }
+      $vks = @(Get-ChordVks $p.key)
+      foreach ($vk in $vks) { [WinInput]::Key([byte]$vk, $false) }
       Write-Result @{ ok = $true; key = $p.key; held = $true }
     }
     "key_up" {
       if ($p.window_id) { $null = Activate-ById $p.window_id }
-      $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
-      $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
-                  "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
-                  space=32; return=13; tab=9; escape=27; backspace=8; delete=46; home=36; end=35; pageup=33; pagedown=34; up=38; down=40; left=37; right=39;
-                  control=17; ctrl=17; alt=18; shift=16; super=91; win=91 }
-      foreach ($part in $chord) {
-        $key = $part.ToLower()
-        if (-not $vkMap.ContainsKey($key)) { throw "unknown key '$part' in chord '$($p.key)'" }
-        [WinInput]::Key([byte]$vkMap[$key], $true)
-      }
+      $vks = @(Get-ChordVks $p.key)
+      foreach ($vk in $vks) { [WinInput]::Key([byte]$vk, $true) }
       Write-Result @{ ok = $true; key = $p.key; held = $false }
     }
     "perform_secondary_action" {
-      Check-Escape
-      $window = Get-WindowById $p.window_id
-      if (-not $window) { throw "window not found (window_id=$($p.window_id)) - refresh state first" }
+      Guard-Input $p.window_id
+      $window = Get-CapturedWindow $p.window_id
       Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       $act = "$($p.action)"
@@ -447,9 +1100,8 @@ public static class WinInput {
       Write-Result @{ ok = $true; element_index = $p.element_index; action = $act }
     }
     "select_text" {
-      Check-Escape
-      $window = Get-WindowById $p.window_id
-      if (-not $window) { throw "window not found (window_id=$($p.window_id))" }
+      Guard-Input $p.window_id
+      $window = Get-CapturedWindow $p.window_id
       Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       $method = $null
@@ -470,12 +1122,15 @@ public static class WinInput {
       Write-Result @{ ok = $true; element_index = $p.element_index; method = $method }
     }
     "paste" {
-      Check-Escape
+      Guard-Input $p.window_id
       if ($p.window_id) { $null = Activate-ById $p.window_id }
       $prev = $null; $had = $false
       try { $prev = [System.Windows.Forms.Clipboard]::GetText(); $had = $true } catch {}
       try {
-        [System.Windows.Forms.Clipboard]::SetText([string]$p.text)
+        $pasteText = [string]$p.text
+        [System.Windows.Forms.Clipboard]::SetText($pasteText)
+        $actual = [System.Windows.Forms.Clipboard]::GetText()
+        if ([string]$actual -cne $pasteText) { throw "verify clipboard text before paste" }
         [WinInput]::Key(17, $false); [WinInput]::Key(86, $false); [WinInput]::Key(86, $true); [WinInput]::Key(17, $true)
         Start-Sleep -Milliseconds 150
       } finally {
@@ -498,81 +1153,63 @@ public static class WinInput {
     "activate_window" {
       $window = Get-WindowById $p.window_id
       if (-not $window) { throw "window not found (window_id=$($p.window_id))" }
-      # Use the window handle via NativeWindowHandle property when present.
-      $h = $window.Current.NativeWindowHandle
-      if ($h -and $h -ne 0) { [WinInput]::Activate([IntPtr]$h) }
+      $h = Get-WindowHwnd $window
+      if ($h -eq [IntPtr]::Zero -or -not [WinInput]::IsWindow($h)) { throw "window is not a usable app window" }
+      Activate-Window $window
       Write-Result @{ ok = $true; window_id = $p.window_id }
     }
     "click" {
+      $btn = Get-MouseButton $p.mouse_button
+      $cnt = Get-ClickCount $p.click_count
+      if ($btn -eq "right" -and $cnt -gt 1) { throw "right double click is not supported" }
       if ($null -ne $p.element_index) {
-        $window = Get-WindowById $p.window_id
-        if (-not $window) { throw "window not found (window_id=$($p.window_id)) - refresh state first" }
+        Guard-Input $p.window_id
+        $window = Get-CapturedWindow $p.window_id
         Activate-Window $window
-        $el = Get-ElementAt $window $p.element_index
-        if (Has-Pattern $el ([System.Windows.Automation.InvokePattern]::Pattern)) {
-          ([System.Windows.Automation.InvokePattern]$el.GetCurrentPattern(
-            [System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
-          Write-Result @{ ok = $true; method = "invoke"; element_index = $p.element_index }
-        } elseif ($el.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit') {
-          # Element-first: focus the editable element directly instead of
-          # falling back to a coordinate click. Subsequent type_text /
-          # press_key then go to this focused control.
-          try {
-            $el.SetFocus()
-            Write-Result @{ ok = $true; method = "focus"; element_index = $p.element_index }
-          } catch {
-            $r = $el.Current.BoundingRectangle
-            $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
-            [WinInput]::Click($cx, $cy, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
-              $(if ($p.click_count) { $p.click_count } else { 1 }))
-            Write-Result @{ ok = $true; method = "coordinate"; element_index = $p.element_index; x = $cx; y = $cy; cursor = [WinInput]::CursorPos() }
-          }
-        } else {
-          $r = $el.Current.BoundingRectangle
-          $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
-          # UIA BoundingRectangle is already in virtual-screen coordinates and
-          # WinInput.Click uses SetCursorPos (virtual pixels), so do NOT
-          # subtract VirtualX/Y here - that pushed the click off-screen for
-          # elements whose document-coordinate bounds exceed the window.
-          [WinInput]::Click($cx, $cy, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
-            $(if ($p.click_count) { $p.click_count } else { 1 }))
-          Write-Result @{ ok = $true; method = "coordinate"; element_index = $p.element_index; x = $cx; y = $cy; cursor = [WinInput]::CursorPos() }
-        }
+        $res = Invoke-ElementClick $window $p.element_index $btn $cnt
+        $res['ok'] = $true
+        Write-Result $res
       } else {
-        Check-Escape
+        Guard-Input $p.window_id
         if ($null -eq $p.x -or $null -eq $p.y) { throw "click needs element_index or x and y" }
-        [WinInput]::Click([int]$p.x, [int]$p.y, $(if ($p.mouse_button) { $p.mouse_button } else { "left" }),
-          $(if ($p.click_count) { $p.click_count } else { 1 }))
+        $null = Prepare-CoordinateInput $p
+        [WinInput]::Click([int]$p.x, [int]$p.y, $btn, $cnt)
         Write-Result @{ ok = $true; method = "coordinate"; x = $p.x; y = $p.y; cursor = [WinInput]::CursorPos() }
       }
     }
+    "click_element" {
+      $btn = Get-MouseButton $p.mouse_button
+      $cnt = Get-ClickCount $p.click_count
+      if ($btn -eq "right" -and $cnt -gt 1) { throw "right double click is not supported" }
+      Guard-Input $p.window_id
+      if ($null -eq $p.element_index) { throw "element_index is required" }
+      $window = Get-CapturedWindow $p.window_id
+      Activate-Window $window
+      $res = Invoke-ElementClick $window ([int]$p.element_index) $btn $cnt
+      $res['ok'] = $true
+      Write-Result $res
+    }
     "press_key" {
-      Check-Escape
+      Guard-Input $p.window_id
       if ($p.window_id) { $null = Activate-ById $p.window_id }
-      $chord = ($p.key -split '\+') | ForEach-Object { $_.Trim() }
-      $vkMap = @{ a=65; b=66; c=67; d=68; e=69; f=70; g=71; h=72; i=73; j=74; k=75; l=76; m=77; n=78; o=79; p=80; q=81; r=82; s=83; t=84; u=85; v=86; w=87; x=88; y=89; z=90;
-                  "0"=48; "1"=49; "2"=50; "3"=51; "4"=52; "5"=53; "6"=54; "7"=55; "8"=56; "9"=57;
-                  space=32; return=13; tab=9; escape=27; backspace=8; delete=46; home=36; end=35; pageup=33; pagedown=34; up=38; down=40; left=37; right=39;
-                  control=17; ctrl=17; alt=18; shift=16; super=91; win=91 }
+      $vks = @(Get-ChordVks $p.key)
       $down = @()
-      foreach ($part in $chord) {
-        $key = $part.ToLower()
-        if (-not $vkMap.ContainsKey($key)) { throw "unknown key '$part' in chord '$($p.key)'" }
-        [WinInput]::Key([byte]$vkMap[$key], $false); $down += $vkMap[$key]
+      foreach ($vk in $vks) {
+        [WinInput]::Key([byte]$vk, $false); $down += $vk
       }
       for ($i = $down.Count - 1; $i -ge 0; $i--) { [WinInput]::Key([byte]$down[$i], $true) }
       Write-Result @{ ok = $true; key = $p.key }
     }
     "type_text" {
-      Check-Escape
+      Guard-Input $p.window_id
       if ($p.window_id) { $null = Activate-ById $p.window_id }
       if (-not $p.text) { throw "type_text needs text" }
       [WinInput]::TypeUnicode([string]$p.text)
       Write-Result @{ ok = $true; chars = $p.text.Length }
     }
     "set_value" {
-      $window = Get-WindowById $p.window_id
-      if (-not $window) { throw "window not found (window_id=$($p.window_id))" }
+      Guard-Input $p.window_id
+      $window = Get-CapturedWindow $p.window_id
       Activate-Window $window
       $el = Get-ElementAt $window $p.element_index
       if (-not (Has-Pattern $el ([System.Windows.Automation.ValuePattern]::Pattern))) {
@@ -583,83 +1220,173 @@ public static class WinInput {
       Write-Result @{ ok = $true; element_index = $p.element_index }
     }
     "scroll" {
-      Check-Escape
-      if ($p.window_id) { $null = Activate-ById $p.window_id }
+      Guard-Input $p.window_id
       if ($null -eq $p.x -or $null -eq $p.y) { throw "scroll needs x and y" }
+      $null = Prepare-CoordinateInput $p
       if ($p.scrollY) { [WinInput]::Wheel([int]$p.x, [int]$p.y, [int]$p.scrollY) }
       if ($p.scrollX) { [WinInput]::WheelH([int]$p.x, [int]$p.y, [int]$p.scrollX) }
       Write-Result @{ ok = $true; x = $p.x; y = $p.y; scrollX = $p.scrollX; scrollY = $p.scrollY; cursor = [WinInput]::CursorPos() }
     }
+    "scroll_element" {
+      Guard-Input $p.window_id
+      if ($null -eq $p.element_index) { throw "element_index is required" }
+      $window = Get-CapturedWindow $p.window_id
+      $el = Get-ElementAt $window ([int]$p.element_index)
+      $dir = Get-ScrollDirection $p.direction
+      $pages = Get-ScrollPages $p.pages
+      $steps = [int][Math]::Max(1, [Math]::Round($pages * 3))
+      $c = Get-ElementCenter $el ([int]$p.element_index)
+      Activate-Window $window
+      Assert-CoordinateTarget @{ window_id = $p.window_id; x = $c.x; y = $c.y }
+      $delta = 120 * $steps
+      switch ($dir) {
+        "up" { [WinInput]::Wheel($c.x, $c.y, $delta) }
+        "down" { [WinInput]::Wheel($c.x, $c.y, -$delta) }
+        "left" { [WinInput]::WheelH($c.x, $c.y, -$delta) }
+        "right" { [WinInput]::WheelH($c.x, $c.y, $delta) }
+      }
+      Start-Sleep -Milliseconds 30
+      Write-Result @{ ok = $true; element_index = [int]$p.element_index; direction = $dir; pages = $pages; x = $c.x; y = $c.y }
+    }
     "drag" {
-      Check-Escape
-      if ($p.window_id) { $null = Activate-ById $p.window_id }
+      Guard-Input $p.window_id
+      $null = Prepare-CoordinateInput $p
       [WinInput]::Drag([int]$p.from_x, [int]$p.from_y, [int]$p.to_x, [int]$p.to_y)
       Write-Result @{ ok = $true; from_x = $p.from_x; from_y = $p.from_y; to_x = $p.to_x; to_y = $p.to_y; cursor = [WinInput]::CursorPos() }
     }
     "launch_app" {
-      if (-not $p.app) { throw "launch_app needs app (path or command name)" }
-      $proc = Start-Process -FilePath ([string]$p.app) -PassThru
-      Start-Sleep -Milliseconds 300
-      Write-Result @{ ok = $true; app = $p.app; pid = $proc.Id }
+      if ([string]::IsNullOrWhiteSpace("$($p.app)")) { throw "app is required" }
+      $app = [string]$p.app
+      $proc = $null
+      if ($app -match '^pid[:_.\-\s]*\d+$' -or $app -match '^\d+$') { throw "launch_app does not support pid app identifiers" }
+      if ($app -match '[&|<>^%!"`]' -or $app -match '[\r\n]') { throw "launch_app has no approved target" }
+      $target = $app
+      $appKey = $app.ToLowerInvariant()
+      $running = $null
+      try { $running = Get-Process -Name $appKey -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+      if ($running -and $running.Path -and (Test-Path -LiteralPath $running.Path)) {
+        $target = $running.Path
+      } elseif ($app -match '[\\/]' -or $app -match '\.exe$') {
+        if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+          $cmd = Get-Command $app -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $cmd -or $cmd.Source -notmatch '\.exe$') {
+            throw "launch_app requires an installed app id from list_apps or a launchable executable identifier"
+          }
+          $target = $cmd.Source
+        }
+      } else {
+        $cmd = Get-Command "$app.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { $cmd = Get-Command $app -ErrorAction SilentlyContinue | Select-Object -First 1 }
+        if (-not $cmd -or $cmd.Source -notmatch '\.exe$') {
+          throw "launch_app requires an installed app id from list_apps or a launchable executable identifier"
+        }
+        $target = $cmd.Source
+      }
+      try { $proc = Start-Process -FilePath $target -PassThru -ErrorAction Stop }
+      catch { throw "launch_app has no approved target" }
+      $found = $null; $deadline = (Get-Date).AddMilliseconds(6000)
+      do {
+        Start-Sleep -Milliseconds 200
+        $targetPid = $proc.Id
+        foreach ($w in (Get-TopWindows)) {
+          try {
+            if ($w.Current.ProcessId -eq $targetPid -and $w.Current.Name -and $w.Current.Name.Trim()) { $found = $w; break }
+          } catch {}
+        }
+        if ($found) { break }
+        try {
+          $childProcs = Get-CimInstance Win32_Process -Filter "ParentProcessId=$targetPid" -ErrorAction SilentlyContinue
+          foreach ($cp in @($childProcs)) {
+            foreach ($w in (Get-TopWindows)) {
+              try { if ($w.Current.ProcessId -eq [int]$cp.ProcessId -and $w.Current.Name -and $w.Current.Name.Trim()) { $found = $w; break } } catch {}
+            }
+            if ($found) { break }
+          }
+        } catch {}
+      } while ((Get-Date) -lt $deadline -and -not $found)
+      if (-not $found) { throw "launched app did not expose a targetable window" }
+      Write-Result @{ ok = $true; app = $app; pid = $proc.Id; window = @{ id = (Window-Id $found); name = $found.Current.Name; class = $found.Current.ClassName } }
+    }
+    "diagnostic_state" {
+      $caps = @()
+      foreach ($k in @($script:Captured.Keys)) {
+        $c = $script:Captured[$k]
+        $caps += @{ windowId = $c.windowId; hwnd = $c.hwnd.ToInt64(); bounds = $c.bounds }
+      }
+      $hookErr = $null
+      try { $hookErr = [InputMonitor]::HookError } catch {}
+      $showing = $false
+      try { $showing = [KiloOverlay]::Showing } catch {}
+      Write-Result @{ ok = $true; pid = $PID; parent_pid = $script:ParentPid
+        foreground = [WinInput]::Foreground().ToInt64()
+        monitor = @{ available = [InputMonitor]::Available; hookError = $hookErr
+          physicalEscape = [InputMonitor]::HasPhysicalEscape(); anyUserInput = [InputMonitor]::AnyUserInput()
+          idleMs = [InputMonitor]::GetIdleMs() }
+        overlay = @{ showing = $showing }
+        captured = $caps }
+    }
+    "close" {
+      $script:Shutdown = $true
+      Write-Result @{ ok = $true; closed = $true }
     }
     "input_state" {
-      # Report whether the user interacted since the previous helper call.
-      # $script:UserInputDetected was sampled before this action ran; the
-      # server surfaces it as a notice so the model re-observes instead of
-      # acting on a stale view of the desktop.
-      Write-Result @{ ok = $true; userInputDetected = $script:UserInputDetected;
-        inputIdleMs = [WinInput]::InputIdleMs(); inputTick = [WinInput]::LastInputTick() }
+      # Hook-based: report physical input recorded by the low-level hooks
+      # since the last check, then clear it. No polling of key state or
+      # last-input time.
+      $detected = [InputMonitor]::TakeAnyUserInput()
+      Write-Result @{ ok = $true; userInputDetected = $detected;
+        inputIdleMs = [InputMonitor]::GetIdleMs(); inputTick = [InputMonitor]::GetTick() }
     }
-    "overlay" {
-      # Blue vignette + banner: a topmost, borderless, click-through form
-      # covering the virtual screen. A 4px blue frame is drawn on the form
-      # and a blue banner across the top reads "Kilo is using your
-      # computer - press Esc to stop". The form never takes focus
-      # (WS_EX_NOACTIVATE) and mouse input passes through it
-      # (WS_EX_TRANSPARENT). This action runs in its own process (spawned
-      # by the server, not via runHelper) and waits until the physical
-      # Escape key is pressed or the stop file appears; it then returns.
-      $stopFile = $p.stop_file
-      $blue = [System.Drawing.Color]::FromArgb(0, 120, 215)
-      $form = New-Object System.Windows.Forms.Form
-      $form.FormBorderStyle = 'None'
-      $form.ShowInTaskbar = $false
-      $form.ControlBox = $false
-      $form.TopMost = $true
-      $form.StartPosition = 'Manual'
-      $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-      $form.Location = $vs.Location
-      $form.Size = $vs.Size
-      $banner = New-Object System.Windows.Forms.Panel
-      $banner.Dock = 'Top'
-      $banner.Height = 36
-      $banner.BackColor = $blue
-      $label = New-Object System.Windows.Forms.Label
-      $label.Dock = 'Fill'
-      $label.Text = 'Kilo is using your computer - press Esc to stop'
-      $label.ForeColor = [System.Drawing.Color]::White
-      $label.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
-      $label.TextAlign = 'MiddleCenter'
-      $banner.Controls.Add($label)
-      $form.Controls.Add($banner)
-      $form.add_Paint({ param($sender, $e)
-        $pen = New-Object System.Drawing.Pen($blue, 4)
-        $e.Graphics.DrawRectangle($pen, 0, 0, $form.ClientSize.Width - 1, $form.ClientSize.Height - 1)
-      })
-      $form.Show()
-      try { [WinInput]::MakeClickThrough($form.Handle) } catch {}
-      while (-not ([WinInput]::EscapePressed()) -and -not ($stopFile -and (Test-Path $stopFile))) {
-        [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 100
-      }
-      $form.Close()
-      $form.Dispose()
-      Write-Result @{ ok = $true; stopped_by_escape = [WinInput]::EscapePressed() }
+    "show_overlay" {
+      # Native-style layered display overlay: KiloOverlay creates a
+      # topmost layered window over the virtual desktop, draws the blue
+      # border + "Kilo is using your computer" / "Esc to cancel" banner in
+      # WM_PAINT, and shuts down on a physical Escape from the hooks.
+      # Returns immediately; the overlay keeps running in this process.
+      [KiloOverlay]::Show()
+      Write-Result @{ ok = $true; showing = [KiloOverlay]::Showing }
+    }
+    "hide_overlay" {
+      [KiloOverlay]::Hide()
+      Write-Result @{ ok = $true; showing = [KiloOverlay]::Showing }
     }
     default {
-      Write-Result @{ error = "unknown action '$Action'" }
+      Write-Result @{ error = "unknown action '$method'" }
+    }
+    } # end switch
+  } # end Invoke-Action
+
+  # Persistent JSON-lines loop: one request per line on stdin,
+  # one {id, ok, ...} / {id, error} response per line on stdout.
+  # Exits on stdin EOF (parent gone) or when the parent pid disappears.
+  while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if (-not $line.Trim()) { continue }
+    $reqId = $null; $method = $null; $params = $null
+    try {
+      $req = $line | ConvertFrom-Json
+      $reqId = $req.id; $method = $req.method; $params = $req.params
+    } catch { continue }
+    if (-not $reqId) { continue }
+    if (-not $params) { $params = [PSCustomObject]@{} }
+    try {
+      Invoke-Action $method $params
+      $result = $script:LastResult
+      if (-not $result) { $result = @{ ok = $true } }
+      $result['id'] = $reqId
+      [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 6 -Compress))
+      [Console]::Out.Flush()
+    } catch {
+      [Console]::Out.WriteLine((@{ id = $reqId; error = $_.Exception.Message } | ConvertTo-Json -Depth 6 -Compress))
+      [Console]::Out.Flush()
+    }
+    if ($script:Shutdown) { break }
+    if ($script:ParentPid -and $script:ParentPid -gt 0) {
+      try { if (-not (Get-Process -Id $script:ParentPid -ErrorAction Stop)) { break } } catch { break }
     }
   }
 } catch {
-  Write-Result @{ error = $_.Exception.Message }
+  # Fatal startup failure: emit one JSON error line (no id available).
+  [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
 }

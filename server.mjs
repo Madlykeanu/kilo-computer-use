@@ -8,7 +8,7 @@
 // (UI Automation + SendInput via P/Invoke), spawned once per tool call.
 // No npm packages required.
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -27,8 +27,14 @@ const PROTOCOL_VERSION = "2024-11-05";
 // Full-desktop screenshots (get_screenshot) keep the combined-monitor
 // origin instead. The server converts points to virtual-screen pixels
 // before sending them to the helper.
-let lastState = null; // { windowId, windowBounds: {x, y, width, height} | null, elementCount, tree, screenshot: {id, originX, originY, width, height, windowId} | null }
-// Active drag_handle sessions: handleId -> { lastPoint: {x, y} } in virtual coords.
+let lastState = null; // { windowId, windowBounds: {x, y, width, height} | null, elementCount, tree, screenshot: record | null }
+// Bounded screenshot registry: every get_window_state screenshot and
+// get_screenshot capture gets a unique id. Coordinate actions resolve an
+// explicit screenshotId (or the latest capture for an explicit window_id)
+// and validate the point against that screenshot's viewport.
+const screenshots = new Map();
+const SCREENSHOT_LIMIT = 24;
+// Active drag_handle sessions: handleId -> { lastPoint: {x, y}, windowId } in virtual coords.
 const dragHandles = new Map();
 // Set by runHelper when the helper reports userInputDetected; appended to
 // the next tool result so the model re-observes instead of acting on a
@@ -41,114 +47,256 @@ let userInputNotice = null;
 let overlayChild = null;
 const OVERLAY_STOP_FILE = join(TMP, "cu-overlay-stop.flag");
 
-function startOverlay() {
-  if (overlayChild) return "Overlay already showing (Kilo is using your computer - press Esc to stop).";
-  rmSync(OVERLAY_STOP_FILE, { force: true });
-  const paramsFile = join(TMP, `cu-overlay-params-${randomUUID()}.json`);
-  writeFileSync(paramsFile, JSON.stringify({ stop_file: OVERLAY_STOP_FILE }));
+// Persistent helper client (native transport shape): spawn once with
+// --parent-pid, JSON-lines over stdio, 10s request timeout (15s for
+// screenshots / typing / launch) that preserves the child on timeout.
+// Turn scope: a session id for this server process and a fresh turn id
+// per tools/call; a physical Escape writes the native interrupt marker
+// cache/computer-use/interrupts/<session>/<turn>/computer-use-escape-stop
+// and stops the turn permanently (no further helper calls this turn).
+const sessionId = randomUUID();
+let turnId = randomUUID();
+let stoppedByEscape = false;
+let helperChild = null;
+let helperBuffer = "";
+const pending = new Map(); // id -> { resolve, reject, timer }
+const ESCAPE_STOP_MESSAGE = "Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use.";
+
+function writeInterruptMarker() {
+  try {
+    const dir = join(TMP, "cache", "computer-use", "interrupts", sessionId, turnId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "computer-use-escape-stop"), "");
+  } catch {}
+}
+
+function killHelper() {
+  if (helperChild) { try { helperChild.kill(); } catch {} helperChild = null; }
+}
+process.on("exit", killHelper);
+process.on("SIGINT", () => { killHelper(); process.exit(0); });
+process.on("SIGTERM", () => { killHelper(); process.exit(0); });
+
+function spawnHelper() {
+  if (helperChild) return helperChild;
   const child = spawn("powershell.exe",
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-     "-File", HELPER, "-Action", "overlay", "-ParamsFile", paramsFile,
-     "-OutFile", join(TMP, `cu-overlay-out-${randomUUID()}.json`)],
-    { stdio: ["ignore", "ignore", "pipe"] });
-  child.on("error", (err) => { log("overlay error:", err.message); overlayChild = null; });
-  child.on("exit", () => { overlayChild = null; });
-  overlayChild = child;
-  return "Overlay showing: blue frame + banner 'Kilo is using your computer - press Esc to stop'. It exits when the user presses Esc or hide_overlay is called.";
-}
-
-function stopOverlay() {
-  if (!overlayChild) return "Overlay is not showing.";
-  try { writeFileSync(OVERLAY_STOP_FILE, ""); } catch {}
-  const child = overlayChild;
-  overlayChild = null;
-  setTimeout(() => { try { child.kill(); } catch {} }, 300);
-  setTimeout(() => { try { rmSync(OVERLAY_STOP_FILE, { force: true }); } catch {} }, 1000);
-  return "Overlay hidden.";
-}
-
-function requireScreenshot(args) {
-  if (!lastState?.screenshot) throw new Error("Take a new desktop screenshot before sending input");
-  if (args.screenshotId && args.screenshotId !== lastState.screenshot.id)
-    throw new Error("Take a new desktop screenshot before sending input");
-  return lastState.screenshot;
-}
-// Convert a screenshot-relative point (0,0 = top-left of the screenshot
-// region) to virtual-screen pixels for the helper. For window screenshots
-// the origin is the window's top-left; for full-desktop screenshots it is
-// the combined-monitor origin. The helper uses SetCursorPos, which
-// handles negative origins natively.
-function toVirtual(shot, x, y) {
-  return { x: Math.round(shot.originX + x), y: Math.round(shot.originY + y) };
-}
-// Resolve a window-relative point (0,0 = window top-left) to virtual
-// pixels. Uses the cached screenshot when screenshotId is supplied;
-// otherwise fetches the target window's bounds (last observed state first,
-// then a fresh get_window lookup) so no screenshot is strictly required
-// when the caller names the window explicitly.
-async function resolvePoint(a, x, y) {
-  if (a.screenshotId) return toVirtual(requireScreenshot(a), x, y);
-  if (a.window_id) {
-    let bounds = (lastState?.windowId === a.window_id && lastState.windowBounds) ? lastState.windowBounds : null;
-    if (!bounds) {
-      const r = await runHelper("get_window", { window_id: a.window_id });
-      if (r.error) throw new Error(r.error);
-      bounds = r.window?.bounds;
-      if (!bounds) throw new Error(`window ${a.window_id} has no bounds - refresh state first`);
+     "-File", HELPER, "-ParentPid", String(process.pid)],
+    { stdio: ["pipe", "pipe", "pipe"] });
+  helperChild = child;
+  child.stderr.on("data", (d) => log("helper stderr:", d.toString().trim()));
+  child.stdout.on("data", (d) => {
+    helperBuffer += d.toString();
+    let nl;
+    while ((nl = helperBuffer.indexOf("\n")) >= 0) {
+      const line = helperBuffer.slice(0, nl).trim();
+      helperBuffer = helperBuffer.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      const p = pending.get(msg.id);
+      if (!p) continue;
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      p.resolve(msg);
     }
-    return { x: Math.round(bounds.x + x), y: Math.round(bounds.y + y) };
-  }
-  return toVirtual(requireScreenshot(a), x, y);
+  });
+  child.on("error", (err) => {
+    if (helperChild !== child) return;
+    log("helper error:", err.message);
+    for (const [, p] of pending) { clearTimeout(p.timer); p.reject(err); }
+    pending.clear();
+    helperChild = null;
+  });
+  child.on("exit", () => {
+    if (helperChild !== child) return;
+    for (const [, p] of pending) { clearTimeout(p.timer); p.reject(new Error("helper exited")); }
+    pending.clear();
+    helperChild = null;
+  });
+  return child;
 }
-// Input methods activate their target window automatically: the explicit
-// window_id when given, otherwise the last observed window. Returns an
-// error response to propagate, or null when activation succeeded / there
-// is no window to activate.
-async function activateIfNeeded(a) {
-  const id = a.window_id || lastState?.windowId;
-  if (!id) return null;
-  const r = await runHelper("activate_window", { window_id: id });
-  if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-  return null;
+
+async function request(method, params, timeoutMs = 10000) {
+  const child = spawnHelper();
+  if (!child.stdin.writable) throw new Error("helper stdin unavailable");
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      // Preserve the helper on timeout (native transport keeps the child
+      // and only rejects the request), so the next call reuses it.
+      reject(new Error(`helper timeout: ${method}`));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    child.stdin.write(JSON.stringify({ id, method, params }) + "\n", (err) => {
+      if (err) { clearTimeout(timer); pending.delete(id); reject(err); }
+    });
+  });
+}
+
+// Helper-level request that converts a physical-Escape error into the
+// native stop: write the interrupt marker, latch stoppedByEscape, and
+// return an error response (or throw when the caller wants a throw).
+async function helperRequest(method, params, timeoutMs) {
+  const r = await request(method, params, timeoutMs);
+  if (r.error) throw new Error(r.error);
+  return r;
+}
+
+// Returns an error response when the helper reported a physical Escape,
+// handling the native stop side effects (interrupt marker + stopped latch).
+function escapeStop() {
+  stoppedByEscape = true;
+  writeInterruptMarker();
+  return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
+}
+// Wrap a helper result: if it carries an Escape error, stop the turn.
+function checkEscapeResult(r) {
+  if (r?.error && /physical Escape/.test(r.error)) { stoppedByEscape = true; writeInterruptMarker(); return true; }
+  return false;
+}
+
+function registerScreenshot(rec) {
+  screenshots.set(rec.id, rec);
+  while (screenshots.size > SCREENSHOT_LIMIT) {
+    const oldest = screenshots.keys().next().value;
+    screenshots.delete(oldest);
+  }
+  return rec;
+}
+function recordWindowScreenshot(id, shot, windowId, windowBounds) {
+  return registerScreenshot({ id, kind: "window", originX: shot.originX, originY: shot.originY,
+    width: shot.width, height: shot.height, windowId, windowBounds: windowBounds || null });
+}
+function recordDesktopScreenshot(id, shot) {
+  return registerScreenshot({ id, kind: "desktop", originX: shot.originX, originY: shot.originY,
+    width: shot.width, height: shot.height, windowId: null, windowBounds: null });
+}
+function latestScreenshotForWindow(windowId) {
+  let found = null;
+  for (const rec of screenshots.values()) {
+    if (rec.kind === "window" && rec.windowId === windowId) found = rec;
+  }
+  return found;
+}
+function screenshotForInput(a) {
+  if (a.screenshotId) {
+    const rec = screenshots.get(a.screenshotId);
+    if (!rec) throw new Error(`unknown screenshotId ${a.screenshotId}`);
+    return rec;
+  }
+  if (a.window_id) {
+    const rec = latestScreenshotForWindow(a.window_id);
+    if (rec) return rec;
+    throw new Error(`no screenshots captured for window ${a.window_id}`);
+  }
+  const latest = lastState?.screenshot ? screenshots.get(lastState.screenshot.id) : null;
+  if (latest) return latest;
+  if (lastState?.windowId) throw new Error(`no screenshots captured for window ${lastState.windowId}`);
+  throw new Error("no screenshots captured for another window");
+}
+// Validate a screenshot-relative point (0,0 = top-left of the screenshot
+// region) and convert it to virtual-screen pixels for the helper. For
+// window screenshots the origin is the window's top-left; for full-desktop
+// screenshots it is the combined-monitor origin. The helper uses
+// SetCursorPos, which handles negative origins natively.
+function resolvePointOnScreenshot(shot, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("x and y must be finite numbers");
+  const sx = Math.round(x), sy = Math.round(y);
+  if (sx < 0 || sy < 0 || sx >= shot.width || sy >= shot.height) {
+    throw new Error(`point (${x}, ${y}) is outside viewport { originX: ${shot.originX}, originY: ${shot.originY}, width: ${shot.width}, height: ${shot.height} }`);
+  }
+  return { x: Math.round(shot.originX + sx), y: Math.round(shot.originY + sy) };
+}
+function resolveCoordinate(a, x, y) {
+  const shot = screenshotForInput(a);
+  const point = resolvePointOnScreenshot(shot, x, y);
+  const windowId = a.window_id || (shot.kind === "window" ? shot.windowId : undefined);
+  return { point, windowId, shot };
+}
+async function resolvePoint(a, x, y) { return resolveCoordinate(a, x, y).point; }
+function normalizeMouseButton(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return "left";
+  switch (String(value).trim().toLowerCase()) {
+    case "l": case "left": return "left";
+    case "r": case "right": return "right";
+    case "m": case "middle": return "middle";
+    default: throw new Error(`unsupported mouse_button: ${value}`);
+  }
+}
+function normalizeClickCount(value) {
+  if (value === undefined || value === null) return 1;
+  if (!Number.isInteger(value) || value < 1) throw new Error("click_count must be >= 1");
+  return value;
+}
+function clickOptions(a) {
+  const button = normalizeMouseButton(a.mouse_button);
+  const count = normalizeClickCount(a.click_count);
+  if (button === "right" && count > 1) throw new Error("right double click is not supported");
+  return { button, count };
+}
+function normalizeScrollDirection(value) {
+  if (value === undefined || value === null) throw new Error("unsupported scroll direction: ");
+  switch (String(value).trim().toLowerCase()) {
+    case "up": case "u": return "up";
+    case "down": case "d": return "down";
+    case "left": case "l": return "left";
+    case "right": case "r": return "right";
+    default: throw new Error(`unsupported scroll direction: ${value}`);
+  }
+}
+function normalizeScrollPages(value) {
+  if (value === undefined || value === null) return 1;
+  const v = Number(value);
+  if (!Number.isFinite(v) || v <= 0) throw new Error("pages must be a finite number > 0");
+  return v;
+}
+function scrollWheelDeltas(a) {
+  if (a.direction !== undefined && a.direction !== null) {
+    const dir = normalizeScrollDirection(a.direction);
+    const pages = normalizeScrollPages(a.pages);
+    const delta = 120 * Math.max(1, Math.round(pages * 3));
+    switch (dir) {
+      case "up": return { scrollX: 0, scrollY: delta };
+      case "down": return { scrollX: 0, scrollY: -delta };
+      case "left": return { scrollX: -delta, scrollY: 0 };
+      case "right": return { scrollX: delta, scrollY: 0 };
+    }
+  }
+  if (!Number.isFinite(a.scrollY) && !Number.isFinite(a.scrollX)) throw new Error("unsupported scroll direction: ");
+  return { scrollX: Number.isFinite(a.scrollX) ? a.scrollX : 0, scrollY: Number.isFinite(a.scrollY) ? a.scrollY : 0 };
+}
+function validateLaunchApp(a) {
+  if (typeof a.app !== "string" || a.app.trim() === "") throw new Error("app is required");
+  const app = a.app.trim();
+  if (/^pid[:_.\-\s]*\d+$/i.test(app) || /^\d+$/.test(app)) throw new Error("launch_app does not support pid app identifiers");
+  if (/[&|<>^%!"`\r\n]/.test(app)) throw new Error("launch_app has no approved target");
+  return app;
 }
 
 function log(...args) { process.stderr.write("[computer-use] " + args.join(" ") + "\n"); }
 
-function runHelper(action, params, needShot) {
-  return new Promise((resolve, reject) => {
-    const outFile = join(TMP, `cu-out-${randomUUID()}.json`);
-    const paramsFile = join(TMP, `cu-params-${randomUUID()}.json`);
-    // Params go through a file, not the command line: PowerShell drops
-    // embedded double quotes from string arguments passed to a child process.
-    writeFileSync(paramsFile, JSON.stringify(params));
-    const shotFile = needShot ? join(TMP, `cu-shot-${randomUUID()}.png`) : "";
-    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-      "-File", HELPER, "-Action", action, "-ParamsFile", paramsFile,
-      "-OutFile", outFile];
-    if (shotFile) args.push("-ShotFile", shotFile);
-    const child = spawn("powershell.exe", args, { stdio: ["ignore", "ignore", "pipe"] });
-    let stderr = "";
-    child.stderr.on("data", (d) => (stderr += d.toString()));
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`helper timeout: ${action}`)); }, 60000);
-    child.on("error", (err) => { clearTimeout(timer); reject(err); });
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      try {
-        if (!existsSync(outFile)) return reject(new Error(`helper produced no result (exit ${code}): ${stderr.slice(-500)}`));
-        const result = JSON.parse(readFileSync(outFile, "utf8"));
-        if (result.userInputDetected) {
-          userInputNotice = `User input detected: the user interacted with the desktop since your last action (last input ${result.inputIdleMs ?? "?"} ms ago). The screen state may have changed - re-observe with get_window_state before acting, and do not assume your previous action took effect as seen.`;
-        }
-        rmSync(outFile, { force: true });
-        rmSync(paramsFile, { force: true });
-        if (shotFile && existsSync(shotFile)) {
-          result._screenshotBase64 = readFileSync(shotFile).toString("base64");
-          rmSync(shotFile, { force: true });
-        }
-        resolve(result);
-      } catch (e) { reject(e); }
-    });
-  });
+// runHelper over the persistent client: one JSON-lines request. The
+// helper returns screenshot pixels as base64 inside screenshot.base64;
+// map it to _screenshotBase64 for the existing handleTool code. A
+// physical-Escape error latches the turn stop (interrupt marker +
+// stoppedByEscape) and throws the native stop message.
+async function runHelper(action, params, needShot) {
+  const r = await request(action, params, needShot ? 15000 : 10000);
+  if (r.error) {
+    if (/physical Escape/.test(r.error)) {
+      stoppedByEscape = true;
+      writeInterruptMarker();
+      throw new Error(ESCAPE_STOP_MESSAGE);
+    }
+    return r;
+  }
+  if (r.userInputDetected) {
+    userInputNotice = `User input detected: the user interacted with the desktop since your last action (last input ${r.inputIdleMs ?? "?"} ms ago). The screen state may have changed - re-observe with get_window_state before acting, and do not assume your previous action took effect as seen.`;
+  }
+  if (r.screenshot?.base64) r._screenshotBase64 = r.screenshot.base64;
+  return r;
 }
 
 const TOOLS = [
@@ -188,12 +336,41 @@ const TOOLS = [
       properties: {
         window_id: { type: "string", description: "Window id from the latest get_window_state. Required when using element_index." },
         element_index: { type: "integer", description: "Element index from the latest get_window_state tree." },
-        x: { type: "integer", description: "Screen x coordinate (use instead of element_index when no suitable element exists)." },
-        y: { type: "integer", description: "Screen y coordinate." },
-        click_count: { type: "integer", description: "Number of clicks. Default 1." },
-        mouse_button: { type: "string", enum: ["left", "right", "middle"], description: "Default 'left'." }
+        x: { type: "integer", description: "Screenshot-relative x coordinate (use instead of element_index when no suitable element exists)." },
+        y: { type: "integer", description: "Screenshot-relative y coordinate." },
+        screenshotId: { type: "string", description: "Screenshot id from get_window_state / get_screenshot. Its origin and viewport bound x/y." },
+        click_count: { type: "integer", description: "Number of clicks >= 1. Default 1. Right double click is not supported." },
+        mouse_button: { type: "string", description: "left|right|middle (aliases l|r|m). Default 'left'." }
       },
       additionalProperties: false
+    }
+  },
+  {
+    name: "click_element",
+    description: "Click an indexed element from the latest get_window_state. Uses InvokePattern when available, focuses Edit elements directly, otherwise validates and clicks the element center. Re-capture get_window_state afterwards.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        window_id: { type: "string", description: "Window id from the latest get_window_state." },
+        element_index: { type: "integer", description: "Element index from the latest get_window_state tree." },
+        click_count: { type: "integer", description: "Number of clicks >= 1. Default 1. Right double click is not supported." },
+        mouse_button: { type: "string", description: "left|right|middle (aliases l|r|m). Default 'left'." }
+      },
+      required: ["window_id", "element_index"], additionalProperties: false
+    }
+  },
+  {
+    name: "scroll_element",
+    description: "Scroll an indexed element from the latest get_window_state in a direction (up|down|left|right) by pages (default 1) using wheel input at the element center. Re-capture get_window_state afterwards.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        window_id: { type: "string", description: "Window id from the latest get_window_state." },
+        element_index: { type: "integer", description: "Element index from the latest get_window_state tree." },
+        direction: { type: "string", description: "Scroll direction: up|down|left|right (aliases u|d|l|r)." },
+        pages: { type: "number", description: "Pages to scroll, finite number > 0. Default 1." }
+      },
+      required: ["window_id", "element_index", "direction"], additionalProperties: false
     }
   },
   {
@@ -235,17 +412,19 @@ const TOOLS = [
   },
   {
     name: "scroll",
-    description: "Scroll at a window-relative point (0,0 = top-left of the target window in the latest window screenshot; pass window_id or screenshotId). scrollY is the wheel delta (positive = down). The target window is activated automatically. Prefer clicking the target element first if it can be scrolled directly.",
+    description: "Scroll at a screenshot-relative point (pass screenshotId, or window_id for a window-relative point). Supply direction (up|down|left|right) and optional pages (>0, default 1), or raw wheel deltas scrollX/scrollY. The target window is activated automatically. Prefer scroll_element when an element supports it.",
     inputSchema: {
       type: "object",
       properties: {
         x: { type: "integer" }, y: { type: "integer" },
         window_id: { type: "string", description: "Window id for window-relative coordinates (activated automatically). Use instead of screenshotId when the point is relative to the window." },
-        screenshotId: { type: "string", description: "Screenshot id from the latest get_window_state / get_screenshot. Omit when window_id is given." },
-        scrollX: { type: "integer", description: "Horizontal wheel delta (reserved; currently only scrollY is applied)." },
-        scrollY: { type: "integer", description: "Vertical wheel delta." }
+        screenshotId: { type: "string", description: "Screenshot id from get_window_state / get_screenshot. Its origin and viewport bound x/y." },
+        direction: { type: "string", description: "Scroll direction: up|down|left|right (aliases u|d|l|r)." },
+        pages: { type: "number", description: "Pages to scroll, finite number > 0. Default 1." },
+        scrollX: { type: "integer", description: "Raw horizontal wheel delta (legacy)." },
+        scrollY: { type: "integer", description: "Raw vertical wheel delta (legacy)." }
       },
-      required: ["x", "y", "scrollY"], additionalProperties: false
+      required: ["x", "y"], additionalProperties: false
     }
   },
   {
@@ -417,6 +596,16 @@ const TOOLS = [
     name: "input_state",
     description: "Report whether the user interacted with the desktop (mouse or keyboard) since the previous computer-use call. Returns userInputDetected and inputIdleMs (ms since the last physical input). When userInputDetected is true, re-observe with get_window_state before acting - the screen may have changed under you.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "diagnostic_state",
+    description: "Return helper and server diagnostics: helper pid/parent pid, monitor availability and hook error, physical Escape/user-input latch, overlay visibility, captured window bounds, last observed window/bounds/element count, screenshot cache keys, drag handle ids, and whether the turn was stopped by physical Escape.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "close",
+    description: "Close the computer-use helper session: asks the helper to shut down, terminates the helper process, and clears server-side screenshot, drag-handle, and last-window state. Does not close any desktop window.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
   }
 ];
 
@@ -425,6 +614,11 @@ function imageContent(base64) { return [{ type: "image", data: base64, mimeType:
 
 async function handleTool(name, args) {
   const a = args || {};
+  // Fresh turn scope per tools/call (native transport derives it from
+  // request metadata); a latched physical Escape stops the whole turn
+  // before any further helper call, as in the native client.
+  turnId = randomUUID();
+  if (stoppedByEscape) return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
   switch (name) {
     case "list_windows": {
       const r = await runHelper("list_windows", {});
@@ -444,8 +638,7 @@ async function handleTool(name, args) {
       lastState = { windowId: r.window.id, windowBounds: r.window.bounds || null,
                     elementCount: r.element_count, tree: r.tree || "", screenshot: lastState?.screenshot ?? null };
       if (includeShot && r.screenshot) {
-        lastState.screenshot = { id: `screenshot-${randomUUID()}`, originX: r.screenshot.originX, originY: r.screenshot.originY,
-                                 width: r.screenshot.width, height: r.screenshot.height, windowId: r.window.id };
+        lastState.screenshot = recordWindowScreenshot(`screenshot-${randomUUID()}`, r.screenshot, r.window.id, r.window.bounds || null);
       }
       const parts = [];
       parts.push(`Window: '${r.window.name}' [${r.window.class}] id=${r.window.id} - ${r.element_count} elements (truncated=${r.truncated}). Focused: ${r.focused_element || "unknown"}`);
@@ -462,10 +655,10 @@ async function handleTool(name, args) {
     case "get_screenshot": {
       const r = await runHelper("get_screenshot", {}, true);
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      const desktopShot = recordDesktopScreenshot(`screenshot-${randomUUID()}`, r.screenshot);
       lastState = { windowId: lastState?.windowId ?? null, windowBounds: lastState?.windowBounds ?? null,
                     elementCount: lastState?.elementCount ?? 0, tree: lastState?.tree ?? "",
-                    screenshot: { id: `screenshot-${randomUUID()}`, originX: r.screenshot.originX, originY: r.screenshot.originY,
-                                  width: r.screenshot.width, height: r.screenshot.height } };
+                    screenshot: desktopShot };
       const s = lastState.screenshot;
       return { content: [...textContent(`Screenshot ${s.width}x${s.height} originX=${s.originX} originY=${s.originY} id=${s.id} (combines ALL monitors; coordinate actions must pass this screenshotId and use screenshot-relative pixels).`),
                           ...(r._screenshotBase64 ? imageContent(r._screenshotBase64) : [])] };
@@ -490,11 +683,10 @@ async function handleTool(name, args) {
       return { content: textContent(`Window id=${r.window.id} app=${r.window.app} title='${r.window.title}'${b}. Call get_window_state next.`) };
     }
     case "move": {
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-      const v = await resolvePoint(a, a.x, a.y);
-      const r = await runHelper("move", { x: v.x, y: v.y, window_id: a.window_id });
+      const c = resolveCoordinate(a, a.x, a.y);
+      const r = await runHelper("move", { x: c.point.x, y: c.point.y, window_id: c.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Moved pointer to (${a.x}, ${a.y}) window-relative (virtual ${r.cursor}). No click.`) };
+      return { content: textContent(`Moved pointer to (${a.x}, ${a.y}) (virtual ${r.cursor}). No click.`) };
     }
     case "move_relative": {
       const r = await runHelper("move_relative", { dx: a.dx, dy: a.dy });
@@ -503,14 +695,12 @@ async function handleTool(name, args) {
     }
     case "key_down": {
       if (!a.key) return { content: textContent("Error: key is required"), isError: true };
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("key_down", { key: a.key, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Held down ${a.key} (not released). Use key_up to release.`) };
     }
     case "key_up": {
       if (!a.key) return { content: textContent(`Error: key is required`), isError: true };
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("key_up", { key: a.key, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Released ${a.key}.`) };
@@ -528,7 +718,6 @@ async function handleTool(name, args) {
     }
     case "paste": {
       if (typeof a.text !== "string") return { content: textContent("Error: text is required"), isError: true };
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("paste", { text: a.text, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Pasted text (previous clipboard restored).`) };
@@ -550,69 +739,78 @@ async function handleTool(name, args) {
       return { content: textContent(`Clipboard cleared.`) };
     }
     case "drag_handle": {
+      const key = a.handle_id || "default";
       if (a.action === "start") {
-        if (dragHandles.has(a.handle_id || "default"))
+        if (dragHandles.has(key))
           return { content: textContent("Error: drag handle can only be started once"), isError: true };
-        const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-        const v = await resolvePoint(a, a.x, a.y);
-        const r = await runHelper("mouse_down", { x: v.x, y: v.y, window_id: a.window_id });
+        const c = resolveCoordinate(a, a.x, a.y);
+          const r = await runHelper("mouse_down", { x: c.point.x, y: c.point.y, window_id: c.windowId });
         if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-        dragHandles.set(a.handle_id || "default", { lastPoint: v });
-        return { content: textContent(`Drag handle started at (${a.x}, ${a.y}) window-relative (virtual ${r.cursor}). Use move_to / end with handle_id '${a.handle_id || "default"}'.`) };
+        dragHandles.set(key, { lastPoint: c.point, windowId: c.windowId, shotId: c.shot.id });
+        return { content: textContent(`Drag handle started at (${a.x}, ${a.y}) (virtual ${r.cursor}). Use move_to / end with handle_id '${key}'.`) };
       }
-      if (!dragHandles.has(a.handle_id || "default"))
+      if (!dragHandles.has(key))
         return { content: textContent("Error: drag handle must be started before moving / ending"), isError: true };
+      const handle = dragHandles.get(key);
       if (a.action === "move_to") {
-        const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-        const v = await resolvePoint(a, a.x, a.y);
-        const r = await runHelper("move", { x: v.x, y: v.y, window_id: a.window_id });
+        const moveArgs = { ...a };
+        if (!moveArgs.screenshotId && handle.shotId) moveArgs.screenshotId = handle.shotId;
+        const c = resolveCoordinate(moveArgs, a.x, a.y);
+        const targetWindowId = c.windowId || handle.windowId;
+        const r = await runHelper("move", { x: c.point.x, y: c.point.y, window_id: targetWindowId });
         if (r.error) {
           // Release the held button on error.
-          try { await runHelper("mouse_up", { ...dragHandles.get(a.handle_id || "default").lastPoint, window_id: a.window_id }); } catch {}
-          dragHandles.delete(a.handle_id || "default");
+          try { await runHelper("mouse_up", { ...handle.lastPoint }); } catch {}
+          dragHandles.delete(key);
           return { content: textContent(`Error: ${r.error}`), isError: true };
         }
-        dragHandles.get(a.handle_id || "default").lastPoint = v;
-        return { content: textContent(`Drag handle moved to (${a.x}, ${a.y}) window-relative (virtual ${r.cursor}). Button still held.`) };
+        handle.lastPoint = c.point;
+        return { content: textContent(`Drag handle moved to (${a.x}, ${a.y}) (virtual ${r.cursor}). Button still held.`) };
       }
       if (a.action === "end") {
-        const last = dragHandles.get(a.handle_id || "default").lastPoint;
-        const r = await runHelper("mouse_up", { ...last, window_id: a.window_id });
-        dragHandles.delete(a.handle_id || "default");
+        const r = await runHelper("mouse_up", { ...handle.lastPoint });
+        dragHandles.delete(key);
         if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
         return { content: textContent(`Drag handle ended (button released at virtual ${r.cursor}).`) };
       }
       return { content: textContent("Error: action must be start, move_to, or end"), isError: true };
     }
     case "click": {
+      const opts = clickOptions(a);
       const useElement = Number.isInteger(a.element_index);
       if (!useElement) {
         if (!Number.isFinite(a.x) || !Number.isFinite(a.y))
-          return { content: textContent("Error: click requires either element_index or finite x and y coordinates"), isError: true };
-        const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-        const v = await resolvePoint(a, a.x, a.y);
-        const r = await runHelper("click", { x: v.x, y: v.y, window_id: a.window_id, click_count: a.click_count || 1, mouse_button: a.mouse_button || "left" });
+          throw new Error("click requires either element_index or finite x and y coordinates");
+        const c = resolveCoordinate(a, a.x, a.y);
+          const r = await runHelper("click", { x: c.point.x, y: c.point.y, window_id: c.windowId, click_count: opts.count, mouse_button: opts.button });
         if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-        return { content: textContent(`Clicked at (${a.x}, ${a.y}) window-relative (virtual ${r.cursor}). Re-capture get_window_state to verify.`) };
+        return { content: textContent(`Clicked at (${a.x}, ${a.y}) (virtual ${r.cursor}). Re-capture get_window_state to verify.`) };
       }
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("click", {
         window_id: a.window_id || lastState?.windowId, element_index: a.element_index,
-        click_count: a.click_count || 1, mouse_button: a.mouse_button || "left"
+        click_count: opts.count, mouse_button: opts.button
+      });
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      return { content: textContent(`Clicked element ${a.element_index} via ${r.method}. Re-capture get_window_state - indexes are now stale.`) };
+    }
+    case "click_element": {
+      const opts = clickOptions(a);
+      if (!Number.isInteger(a.element_index)) throw new Error("element_index is required");
+      const r = await runHelper("click_element", {
+        window_id: a.window_id, element_index: a.element_index,
+        click_count: opts.count, mouse_button: opts.button
       });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Clicked element ${a.element_index} via ${r.method}. Re-capture get_window_state - indexes are now stale.`) };
     }
     case "press_key": {
       if (!a.key) return { content: textContent("Error: key is required"), isError: true };
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("press_key", { key: a.key, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Pressed ${a.key}. Re-capture get_window_state to verify.`) };
     }
     case "type_text": {
       if (typeof a.text !== "string") return { content: textContent("Error: text is required"), isError: true };
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
       const r = await runHelper("type_text", { text: a.text, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       return { content: textContent(`Typed ${r.chars} character(s). Re-capture get_window_state to verify.`) };
@@ -624,25 +822,39 @@ async function handleTool(name, args) {
       return { content: textContent(`Set value on element ${a.element_index}. Re-capture get_window_state to verify.`) };
     }
     case "scroll": {
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-      const v = await resolvePoint(a, a.x, a.y);
-      const r = await runHelper("scroll", { x: v.x, y: v.y, window_id: a.window_id, scrollX: a.scrollX || 0, scrollY: a.scrollY });
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) throw new Error("scroll requires finite x and y coordinates");
+      const deltas = scrollWheelDeltas(a);
+      const c = resolveCoordinate(a, a.x, a.y);
+      const r = await runHelper("scroll", { x: c.point.x, y: c.point.y, window_id: c.windowId, scrollX: deltas.scrollX, scrollY: deltas.scrollY });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Scrolled at (${a.x}, ${a.y}) window-relative (virtual ${r.cursor}) scrollX=${a.scrollX || 0} scrollY=${a.scrollY}. Re-capture get_window_state to verify.`) };
+      return { content: textContent(`Scrolled at (${a.x}, ${a.y}) (virtual ${r.cursor}) scrollX=${deltas.scrollX} scrollY=${deltas.scrollY}. Re-capture get_window_state to verify.`) };
+    }
+    case "scroll_element": {
+      if (!Number.isInteger(a.element_index)) throw new Error("element_index is required");
+      const r = await runHelper("scroll_element", {
+        window_id: a.window_id, element_index: a.element_index, direction: a.direction, pages: a.pages
+      });
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      return { content: textContent(`Scrolled element ${a.element_index} ${r.direction} (${r.pages} page(s), virtual ${r.x},${r.y}). Re-capture get_window_state to verify.`) };
     }
     case "drag": {
-      const actErr = await activateIfNeeded(a); if (actErr) return actErr;
-      const from = await resolvePoint(a, a.from_x, a.from_y);
-      const to = await resolvePoint(a, a.to_x, a.to_y);
-      const r = await runHelper("drag", { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y, window_id: a.window_id });
+      if (![a.from_x, a.from_y, a.to_x, a.to_y].every(Number.isFinite))
+        throw new Error("drag requires finite from_x, from_y, to_x, and to_y coordinates");
+      const fromC = resolveCoordinate(a, a.from_x, a.from_y);
+      const toC = resolveCoordinate(a, a.to_x, a.to_y);
+      const r = await runHelper("drag", { from_x: fromC.point.x, from_y: fromC.point.y, to_x: toC.point.x, to_y: toC.point.y, window_id: fromC.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Dragged (${a.from_x}, ${a.from_y}) -> (${a.to_x}, ${a.to_y}) window-relative. Re-capture get_window_state to verify.`) };
+      return { content: textContent(`Dragged (${a.from_x}, ${a.from_y}) -> (${a.to_x}, ${a.to_y}). Re-capture get_window_state to verify.`) };
     }
     case "show_overlay": {
-      return { content: textContent(startOverlay()) };
+      const r = await runHelper("show_overlay", {});
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      return { content: textContent("Overlay showing: blue frame + banner 'Kilo is using your computer' / 'Esc to cancel'. It exits when the user presses the physical Escape key or hide_overlay is called. Returns immediately; the overlay keeps running in the persistent helper while you keep acting.") };
     }
     case "hide_overlay": {
-      return { content: textContent(stopOverlay()) };
+      const r = await runHelper("hide_overlay", {});
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      return { content: textContent("Overlay hidden.") };
     }
     case "input_state": {
       const r = await runHelper("input_state", {});
@@ -650,10 +862,43 @@ async function handleTool(name, args) {
       return { content: textContent(`userInputDetected=${r.userInputDetected === true} inputIdleMs=${r.inputIdleMs ?? "?"} (ms since last physical mouse/keyboard input). ${r.userInputDetected === true ? "The user interacted since your last call - re-observe with get_window_state before acting." : "No user input detected since your last call."}`) };
     }
     case "launch_app": {
-      if (!a.app) return { content: textContent("Error: app is required"), isError: true };
-      const r = await runHelper("launch_app", { app: a.app });
+      const app = validateLaunchApp(a);
+      const r = await runHelper("launch_app", { app });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Launched '${a.app}' (pid ${r.pid}). Call list_windows to find its window.`) };
+      const w = r.window ? ` window=${r.window.id} '${r.window.name}'` : "";
+      return { content: textContent(`Launched '${r.app || app}' (pid ${r.pid})${w}. Call get_window_state next.`) };
+    }
+    case "diagnostic_state": {
+      const r = await runHelper("diagnostic_state", {});
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      const diag = {
+        helper: r,
+        server: {
+          pid: process.pid,
+          session_id: sessionId,
+          turn_id: turnId,
+          last_window_id: lastState?.windowId ?? null,
+          last_window_bounds: lastState?.windowBounds ?? null,
+          element_count: lastState?.elementCount ?? 0,
+          screenshot_cache_keys: [...screenshots.keys()],
+          screenshot_cache_limit: SCREENSHOT_LIMIT,
+          drag_handle_ids: [...dragHandles.keys()],
+          stopped_by_escape: stoppedByEscape
+        }
+      };
+      return { content: textContent(JSON.stringify(diag, null, 2)) };
+    }
+    case "close": {
+      let r;
+      try { r = await runHelper("close", {}); } catch (e) { r = { error: e.message }; }
+      killHelper();
+      dragHandles.clear();
+      screenshots.clear();
+      lastState = null;
+      stoppedByEscape = false;
+      userInputNotice = null;
+      if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      return { content: textContent("Computer-use helper closed; cached screenshots, drag handles, and last-window state cleared.") };
     }
     default:
       return { content: textContent(`Unknown tool: ${name}`), isError: true };
@@ -681,7 +926,12 @@ rl.on("line", async (line) => {
       result = { tools: TOOLS };
     } else if (req.method === "tools/call") {
       userInputNotice = null;
-      result = await handleTool(req.params.name, req.params.arguments);
+      try {
+        result = await handleTool(req.params.name, req.params.arguments || {});
+      } catch (e) {
+        log("tool error:", e.message);
+        result = { content: textContent(`Error: ${e.message}`), isError: true };
+      }
       if (userInputNotice && Array.isArray(result.content)) {
         result.content.push(...textContent(userInputNotice));
         userInputNotice = null;
