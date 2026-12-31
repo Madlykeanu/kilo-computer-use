@@ -610,9 +610,12 @@ public static class KiloOverlay {
   }
 
   static void DrawPill(Graphics graphics, int width, uint elapsed, float scale) {
-    using (FontFamily family = new FontFamily("Segoe UI"))
-    using (GraphicsPath status = TextPath(StatusText, family, FontStyle.Regular, scale))
-    using (GraphicsPath cancel = TextPath(CancelText, family, FontStyle.Bold, scale)) {
+    // The native DirectWrite layout uses weight 400 for the status and 600
+    // for the cancel action; Segoe UI Semibold matches that second weight.
+    using (FontFamily statusFamily = new FontFamily("Segoe UI"))
+    using (FontFamily cancelFamily = new FontFamily("Segoe UI Semibold"))
+    using (GraphicsPath status = TextPath(StatusText, statusFamily, FontStyle.Regular, scale))
+    using (GraphicsPath cancel = TextPath(CancelText, cancelFamily, FontStyle.Regular, scale)) {
       RectangleF statusBounds = status.GetBounds();
       RectangleF cancelBounds = cancel.GetBounds();
       float statusWidth = (float)Math.Ceiling(statusBounds.Width);
