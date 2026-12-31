@@ -8,7 +8,7 @@
 // helper.ps1 process (UI Automation + SendInput via P/Invoke) over
 // JSON-lines stdio. No npm packages required.
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, watch, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -41,9 +41,9 @@ const dragHandles = new Map();
 // stale view after the user interacted with the desktop.
 let userInputNotice = null;
 // Automatic overlay: show the yellow status pill/edge glow while computer-use tools are
-// active, and hide it after a short idle period. MCP has no turn-end signal,
-// so inactivity is the available proxy. Explicit show_overlay keeps the
-// overlay visible until hide_overlay or the physical Escape stop.
+// active, and hide it when the host turn ends or is cancelled. The Kilo plugin
+// forwards session lifecycle events through a local signal file; the idle timer
+// remains a fallback for MCP clients without that integration.
 const OVERLAY_IDLE_MS = (() => {
   const n = Number(process.env.KILO_CU_OVERLAY_IDLE_MS);
   return Number.isFinite(n) && n > 0 ? n : 12000;
@@ -67,14 +67,36 @@ async function autoShowOverlay() {
   if (overlayManual) { clearOverlayTimer(); return; }
   clearOverlayTimer();
   if (overlayAutoShown) return;
+  const token = overlayToken;
   try {
     const r = await runHelper("show_overlay", {});
     if (r.error) throw new Error(r.error);
-    overlayAutoShown = r.showing === true;
+    if (token === overlayToken) overlayAutoShown = r.showing === true;
   } catch (e) {
     log("overlay auto-show failed:", e.message);
   }
 }
+async function endTurn() {
+  clearOverlayTimer();
+  overlayToken++;
+  overlayAutoShown = false;
+  overlayManual = false;
+  stoppedByEscape = false;
+  if (!helperChild) return;
+  try {
+    const r = await request("hide_overlay", {}, 5000);
+    if (r.error) throw new Error(r.error);
+  } catch (e) { log("overlay turn-end hide failed:", e.message); }
+}
+const TURN_SIGNAL_DIR = join(TMP, "cache", "computer-use", "turn-ended");
+const TURN_SIGNAL_NAME = String(process.ppid);
+try {
+  mkdirSync(TURN_SIGNAL_DIR, { recursive: true });
+  const turnSignalWatcher = watch(TURN_SIGNAL_DIR, (eventType, filename) => {
+    if (String(filename) === TURN_SIGNAL_NAME) void endTurn();
+  });
+  turnSignalWatcher.unref();
+} catch (e) { log("turn-end watcher unavailable:", e.message); }
 function scheduleOverlayHide() {
   if (overlayManual || !overlayAutoShown) return;
   clearOverlayTimer();
@@ -633,7 +655,7 @@ const TOOLS = [
   },
   {
     name: "show_overlay",
-    description: "Show the yellow status-pill/edge-glow overlay ('Kilo is using your computer - press Esc to stop'). It is click-through and never takes focus. The overlay is shown automatically during computer-use tool activity and hides after an idle period; use this tool to keep it visible until hide_overlay or a physical Escape. Returns immediately; the overlay runs in the persistent helper.",
+    description: "Show the yellow status-pill/edge-glow overlay ('Kilo is using your computer - press Esc to stop'). It is click-through and never takes focus. The overlay is shown automatically during computer-use tool activity and hides when the turn ends; use this tool to keep it visible until the turn ends, hide_overlay, or a physical Escape. Returns immediately; the overlay runs in the persistent helper.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {
@@ -914,7 +936,7 @@ async function handleToolInner(name, a) {
         return { content: textContent(`Error: ${r.error || "Overlay did not appear"}`), isError: true };
       }
       overlayManual = true; overlayAutoShown = false;
-      return { content: textContent("Overlay showing: yellow status pill + edge glow, 'Kilo is using your computer' / 'Esc to cancel'. It stays visible until hide_overlay or the physical Escape key. Returns immediately; the overlay runs in the persistent helper while you keep acting.") };
+      return { content: textContent("Overlay showing: yellow status pill + edge glow, 'Kilo is using your computer' / 'Esc to cancel'. It stays visible until the turn ends, hide_overlay, or the physical Escape key. Returns immediately; the overlay runs in the persistent helper while you keep acting.") };
     }
     case "hide_overlay": {
       clearOverlayTimer(); overlayToken++;
@@ -986,6 +1008,10 @@ rl.on("line", async (line) => {
   let req;
   try { req = JSON.parse(line); } catch { return; }
   if (req.method === "notifications/initialized") return;
+  if (req.method === "notifications/cancelled" || req.method === "notifications/end_turn") {
+    void endTurn();
+    return;
+  }
   if (!req.id && req.id !== 0) return;
   try {
     let result;
