@@ -12,6 +12,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# JSON-lines is always UTF-8, regardless of the console code page inherited
+# from Kilo. Otherwise PowerShell 5.1 can decode input as CP437 while the
+# response round-trip still looks correct to the MCP client.
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
 
 # Set by Write-Result; the main loop serializes it as one JSON line.
 $script:LastResult = $null
@@ -48,20 +54,27 @@ public static class WinInput {
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint processId);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+  [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr tokenHandle, uint tokenInformationClass, IntPtr tokenInformation, uint tokenInformationLength, out uint returnLength);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
   [DllImport("user32.dll")] public static extern IntPtr GetFocus();
   [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] inputs, int cbSize);
+  [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
   [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
   [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookExW(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -141,6 +154,39 @@ public static class WinInput {
   static int VirtualW() { return GetSystemMetrics(78); } // SM_CXVIRTUALSCREEN
   static int VirtualH() { return GetSystemMetrics(79); } // SM_CYVIRTUALSCREEN
 
+  static bool ProcessTokenFlag(IntPtr process, uint informationClass) {
+    IntPtr token;
+    if (!OpenProcessToken(process, 0x0008, out token)) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "could not inspect target process token");
+    }
+    try {
+      IntPtr buffer = Marshal.AllocHGlobal(4);
+      try {
+        uint returned;
+        if (!GetTokenInformation(token, informationClass, buffer, 4, out returned)) {
+          throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "could not inspect target process integrity");
+        }
+        return Marshal.ReadInt32(buffer) != 0;
+      } finally { Marshal.FreeHGlobal(buffer); }
+    } finally { CloseHandle(token); }
+  }
+  public static void EnsureTargetInputAllowed(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return;
+    uint pid;
+    if (GetWindowThreadProcessId(hWnd, out pid) == 0) return;
+    IntPtr process = OpenProcess(0x1000, false, pid);
+    if (process == IntPtr.Zero) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "could not inspect target process for input authorization");
+    }
+    try {
+      // TokenElevation=20 and TokenUIAccess=26. Medium-integrity helpers
+      //cannot inject into elevated/UIAccess targets through SendInput.
+      if ((ProcessTokenFlag(process, 20) && !ProcessTokenFlag(GetCurrentProcess(), 20)) ||
+          (ProcessTokenFlag(process, 26) && !ProcessTokenFlag(GetCurrentProcess(), 26))) {
+        throw new InvalidOperationException("WINDOWS_ELEVATED_TARGET_BLOCKED: target window is elevated; run Kilo as administrator to control it");
+      }
+    } finally { CloseHandle(process); }
+  }
   // Absolute move: dx/dy are normalized 0..65535 across the VIRTUAL screen,
   // so negative-origin monitors map correctly. All coordinate input in the
   // helper is in virtual-screen pixels; the server converts screenshot-
@@ -148,7 +194,14 @@ public static class WinInput {
   // MoveTo takes VIRTUAL-screen pixel coords (server adds the screenshot
   // origin). SetCursorPos handles negative origins natively, unlike
   // mouse_event ABSOLUTE which normalizes against the primary monitor.
-  static void MoveToAbsolute(int vx, int vy) { SetCursorPos(vx, vy); }
+  static void MoveToAbsolute(int vx, int vy) {
+    EnsureTargetInputAllowed(RootWindowAt(vx, vy));
+    if (!SetCursorPos(vx, vy)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SetCursorPos failed");
+    POINT actual;
+    if (!GetCursorPos(out actual) || actual.X != vx || actual.Y != vy) {
+      throw new InvalidOperationException("cursor did not move to requested virtual coordinate " + vx + "," + vy);
+    }
+  }
   public static bool EscapePressed() { return (GetAsyncKeyState(27) & 0x8000) != 0; }
   // Tick count (ms, wraps like Environment.TickCount) of the most recent
   // physical input. The server compares this against a baseline file: if it
@@ -290,6 +343,16 @@ public static class WinInput {
       }
     } finally { EndInjection(); }
   }
+  // SendInput queues Ctrl+V ahead of later clipboard restoration. Flush the
+  // foreground UI thread before putting the user's clipboard contents back.
+  public static void FlushForegroundInput() {
+    IntPtr hWnd = GetForegroundWindow();
+    if (hWnd == IntPtr.Zero) throw new Exception("no foreground window for paste synchronization");
+    IntPtr result;
+    if (SendMessageTimeout(hWnd, 0, IntPtr.Zero, IntPtr.Zero, 0x0003, 5000, out result) == IntPtr.Zero) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "target UI queue did not flush after paste");
+    }
+  }
   public static bool ForegroundMatchesTarget(IntPtr hWnd) {
     IntPtr fg = GetForegroundWindow();
     if (fg == IntPtr.Zero) return false;
@@ -319,7 +382,14 @@ public static class WinInput {
     return tgtPid != 0 && tgtPid == focusPid;
   }
   public static bool Activate(IntPtr hWnd) {
-    if (ForegroundMatchesTarget(hWnd) && !IsIconic(hWnd)) return true;
+    EnsureTargetInputAllowed(hWnd);
+    // GW_ENABLEDPOPUP resolves a modal dialog owned by this window. Activating
+    // only its owner can leave the dialog behind and strand keyboard input.
+    IntPtr popup = GetWindow(hWnd, 6);
+    bool hasPopup = popup != IntPtr.Zero && IsWindowVisible(popup);
+    if (hasPopup) hWnd = popup;
+    if (GetForegroundWindow() == hWnd && !IsIconic(hWnd)) return true;
+    if (!hasPopup && ForegroundMatchesTarget(hWnd) && !IsIconic(hWnd)) return true;
     IntPtr fg = GetForegroundWindow();
     uint fgPid, tgtPid;
     uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out fgPid);
@@ -371,6 +441,7 @@ public static class InputMonitor {
   static IntPtr _winEventHook;
 
   public static void ClearAll() { lock (_lock) { _counts.Clear(); _anyPhysical = false; } }
+  public static void ResetTurn() { lock (_lock) { _counts.Clear(); _anyPhysical = false; _physicalEscape = false; } }
   public static bool Available { get { lock (_lock) { return _available; } } }
   public static string HookError { get { lock (_lock) { return _hookError; } } }
   public static bool HasPhysicalEscape() { lock (_lock) { return _physicalEscape; } }
@@ -413,7 +484,7 @@ public static class InputMonitor {
       uint pid; WinInput.GetWindowThreadProcessId(h, out pid);
       System.Text.StringBuilder cls = new System.Text.StringBuilder(256);
       WinInput.GetClassNameW(h, cls, 256);
-      return pid + ":" + cls.ToString();
+      return pid + ":" + cls.ToString() + ":" + h.ToInt64();
     } catch { return ""; }
   }
   static void Record() {
@@ -955,21 +1026,31 @@ public static class KiloOverlay {
     return $out
   }
   function Get-WindowById($id) {
-    # id is "pid:class" (unique per window) or a bare pid (first match).
+    # Public ids are "pid:class:hwnd". Accept legacy pid:class and bare pid
+    # identifiers for compatibility, but never confuse same-process windows.
     if ([string]::IsNullOrWhiteSpace("$id")) { throw "window id is required" }
-    $parts = "$id" -split ':', 2
+    $text = "$id"
     $targetPid = 0
-    if (-not [int]::TryParse($parts[0], [ref]$targetPid)) { return $null }
     $targetClass = $null
-    if ($parts.Count -gt 1) { $targetClass = $parts[1] }
+    $targetHwnd = [IntPtr]::Zero
+    if ($text -match '^(\d+):(.*):(\d+)$') {
+      $targetPid = [int]$Matches[1]
+      $targetClass = $Matches[2]
+      $targetHwnd = [IntPtr][int64]$Matches[3]
+    } else {
+      $parts = $text -split ':', 2
+      if (-not [int]::TryParse($parts[0], [ref]$targetPid)) { return $null }
+      if ($parts.Count -gt 1) { $targetClass = $parts[1] }
+    }
     foreach ($w in (Get-TopWindows)) {
       if ($w.Current.ProcessId -ne $targetPid) { continue }
       if ($targetClass -and $w.Current.ClassName -ne $targetClass) { continue }
+      if ($targetHwnd -ne [IntPtr]::Zero -and (Get-WindowHwnd $w) -ne $targetHwnd) { continue }
       return $w
     }
     return $null
   }
-  function Window-Id($w) { return "$($w.Current.ProcessId):$($w.Current.ClassName)" }
+  function Window-Id($w) { return "$($w.Current.ProcessId):$($w.Current.ClassName):$($w.Current.NativeWindowHandle)" }
   function Get-WindowByName($name) {
     foreach ($w in (Get-TopWindows)) {
       if ($w.Current.Name -eq $name) { return $w }
@@ -1148,9 +1229,16 @@ public static class KiloOverlay {
     if (-not $window) { return }
     $h = $window.Current.NativeWindowHandle
     if ($h -and $h -ne 0) {
+      $wasForeground = [WinInput]::ForegroundMatchesTarget([IntPtr]$h)
       $ok = [WinInput]::Activate([IntPtr]$h)
       if (-not $ok) {
         throw "WINDOWS_ACTIVATION_FAILED: target window $([IntPtr]$h) did not become foreground"
+      }
+      if (-not $wasForeground) {
+        Start-Sleep -Milliseconds 120
+        if (-not [WinInput]::ForegroundMatchesTarget([IntPtr]$h)) {
+          throw "WINDOWS_ACTIVATION_FAILED: target window $([IntPtr]$h) did not remain foreground"
+        }
       }
     }
   }
@@ -1194,7 +1282,7 @@ public static class KiloOverlay {
     "list_windows" {
       $wins = @()
       foreach ($w in (Get-TopWindows)) {
-        $wins += @{ id = "$($w.Current.ProcessId):$($w.Current.ClassName)"; name = $w.Current.Name; class = $w.Current.ClassName;
+        $wins += @{ id = (Window-Id $w); name = $w.Current.Name; class = $w.Current.ClassName;
                     bounds = "$($w.Current.BoundingRectangle)" }
       }
       Write-Result @{ ok = $true; windows = $wins }
@@ -1451,7 +1539,7 @@ public static class KiloOverlay {
         }
         if (-not $setOk) { throw "could not set and verify clipboard text before paste" }
         [WinInput]::Key(17, $false); [WinInput]::Key(86, $false); [WinInput]::Key(86, $true); [WinInput]::Key(17, $true)
-        Start-Sleep -Milliseconds 150
+        [WinInput]::FlushForegroundInput()
       } finally {
         for ($i = 0; $i -lt 20 -and -not $restored; $i++) {
           try {
@@ -1538,6 +1626,7 @@ public static class KiloOverlay {
       if ($p.window_id) { $null = Activate-ById $p.window_id }
       if (-not $p.text) { throw "type_text needs text" }
       [WinInput]::TypeUnicode([string]$p.text)
+      [WinInput]::FlushForegroundInput()
       Write-Result @{ ok = $true; chars = $p.text.Length }
     }
     "set_value" {
@@ -1583,7 +1672,8 @@ public static class KiloOverlay {
     }
     "drag" {
       Guard-Input $p.window_id
-      $null = Prepare-CoordinateInput $p
+      $null = Prepare-CoordinateInput @{ window_id = $p.window_id; x = $p.from_x; y = $p.from_y }
+      Assert-CoordinateTarget @{ window_id = $p.window_id; x = $p.to_x; y = $p.to_y }
       [WinInput]::Drag([int]$p.from_x, [int]$p.from_y, [int]$p.to_x, [int]$p.to_y)
       Write-Result @{ ok = $true; from_x = $p.from_x; from_y = $p.from_y; to_x = $p.to_x; to_y = $p.to_y; cursor = [WinInput]::CursorPos() }
     }
@@ -1637,8 +1727,14 @@ public static class KiloOverlay {
           }
         } catch {}
       } while ((Get-Date) -lt $deadline -and -not $found)
-      if (-not $found) { throw "launched app did not expose a targetable window" }
-      Write-Result @{ ok = $true; app = $app; pid = $proc.Id; window = @{ id = (Window-Id $found); name = $found.Current.Name; class = $found.Current.ClassName } }
+      # Packaged apps and launcher executables often hand off to an unrelated
+      # process (calc.exe -> CalculatorApp.exe). Launch succeeded even when
+      # no child window is attributable; list_windows is the discovery step.
+      if ($found) {
+        Write-Result @{ ok = $true; app = $app; pid = $proc.Id; window = @{ id = (Window-Id $found); name = $found.Current.Name; class = $found.Current.ClassName } }
+      } else {
+        Write-Result @{ ok = $true; app = $app; pid = $proc.Id }
+      }
     }
     "diagnostic_state" {
       $caps = @()
@@ -1678,6 +1774,7 @@ public static class KiloOverlay {
     }
     "hide_overlay" {
       [KiloOverlay]::Hide()
+      if ($p.reset_turn) { [InputMonitor]::ResetTurn() }
       Write-Result @{ ok = $true; showing = [KiloOverlay]::Showing }
     }
     default {

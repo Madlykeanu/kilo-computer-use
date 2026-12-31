@@ -96,7 +96,7 @@ async function endTurn() {
   stoppedByEscape = false;
   if (!helperChild) return;
   try {
-    const r = await request("hide_overlay", {}, 5000);
+    const r = await request("hide_overlay", { reset_turn: true }, 5000);
     if (r.error) throw new Error(r.error);
   } catch (e) { log("overlay turn-end hide failed:", e.message); }
 }
@@ -479,7 +479,7 @@ const TOOLS = [
   },
   {
     name: "type_text",
-    description: "Type text into the current keyboard focus (Unicode, one character at a time). The target window (window_id, or the last observed window) is activated automatically, so focus an Edit element by element_index first when targeting a specific field. Then re-capture state to verify. Do not use for passwords or secrets.",
+    description: "Type text into the current keyboard focus. Short single-line ASCII is typed one character at a time; multiline, long, or non-ASCII text uses a synchronized temporary clipboard paste. The target window (window_id, or the last observed window) is activated automatically, so focus an Edit element by element_index first when targeting a specific field. Then re-capture state to verify. Do not use for passwords or secrets.",
     inputSchema: {
       type: "object",
       properties: {
@@ -710,10 +710,10 @@ async function handleTool(name, args) {
   // request metadata); a latched physical Escape stops the whole turn
   // before any further helper call, as in the native client.
   turnId = randomUUID();
-  if (stoppedByEscape) return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
+  if (stoppedByEscape && name !== "close" && name !== "diagnostic_state") return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
   const autoOverlay = !OVERLAY_AUTO_EXEMPT.has(name);
   if (autoOverlay) await autoShowOverlay();
-  if (stoppedByEscape) return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
+  if (stoppedByEscape && name !== "close" && name !== "diagnostic_state") return { content: textContent(ESCAPE_STOP_MESSAGE), isError: true };
   try {
     return await handleToolInner(name, a);
   } finally {
@@ -738,8 +738,13 @@ async function handleToolInner(name, a) {
       const r = await runHelper("get_window_state",
         { window_id: a.window_id, app: a.app, include_screenshot: includeShot, include_text: includeText }, includeShot);
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
+      // A new observation supersedes every earlier capture of this window,
+      // including text-only observations that contain no replacement image.
+      for (const [id, shot] of screenshots) {
+        if (shot.kind === "window" && shot.windowId === r.window.id) screenshots.delete(id);
+      }
       lastState = { windowId: r.window.id, windowBounds: r.window.bounds || null,
-                    elementCount: r.element_count, tree: r.tree || "", screenshot: lastState?.screenshot ?? null };
+                    elementCount: r.element_count, tree: r.tree || "", screenshot: null };
       if (includeShot && r.screenshot) {
         lastState.screenshot = recordWindowScreenshot(`screenshot-${randomUUID()}`, r.screenshot, r.window.id, r.window.bounds || null);
       }
@@ -914,9 +919,12 @@ async function handleToolInner(name, a) {
     }
     case "type_text": {
       if (typeof a.text !== "string") return { content: textContent("Error: text is required"), isError: true };
-      const r = await runHelper("type_text", { text: a.text, window_id: a.window_id || lastState?.windowId });
+      // Long, multiline, or non-ASCII input is not consistent across Windows
+      // controls and keyboard layouts. Use synchronized clipboard paste.
+      const action = /[\r\n]/.test(a.text) || a.text.length > 32 || /[^\x00-\x7F]/.test(a.text) ? "paste" : "type_text";
+      const r = await runHelper(action, { text: a.text, window_id: a.window_id || lastState?.windowId });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
-      return { content: textContent(`Typed ${r.chars} character(s). Re-capture get_window_state to verify.`) };
+      return { content: textContent(`Typed ${a.text.length} character(s). Re-capture get_window_state to verify.`) };
     }
     case "set_value": {
       if (typeof a.value !== "string") return { content: textContent("Error: value is required"), isError: true };
@@ -976,7 +984,8 @@ async function handleToolInner(name, a) {
       const r = await runHelper("launch_app", { app });
       if (r.error) return { content: textContent(`Error: ${r.error}`), isError: true };
       const w = r.window ? ` window=${r.window.id} '${r.window.name}'` : "";
-      return { content: textContent(`Launched '${r.app || app}' (pid ${r.pid})${w}. Call get_window_state next.`) };
+      const next = r.window ? " Call get_window_state next." : " Call list_windows to find its window.";
+      return { content: textContent(`Launched '${r.app || app}' (pid ${r.pid})${w}.${next}`) };
     }
     case "diagnostic_state": {
       const r = await runHelper("diagnostic_state", {});
@@ -1030,10 +1039,14 @@ rl.on("line", async (line) => {
   let req;
   try { req = JSON.parse(line); } catch { return; }
   if (req.method === "notifications/initialized") return;
-  if (req.method === "notifications/cancelled" || req.method === "notifications/end_turn") {
-    void endTurn();
+  // Kilo emits request-scoped cancellation/end-turn notifications after
+  // individual tool calls. Once its plugin integration is available, only
+  // session.idle/turn.close signals may finish the overlay turn.
+  if (req.method === "notifications/end_turn") {
+    if (!turnLifecycleIntegrated) void endTurn();
     return;
   }
+  if (req.method === "notifications/cancelled") return;
   if (!req.id && req.id !== 0) return;
   try {
     let result;

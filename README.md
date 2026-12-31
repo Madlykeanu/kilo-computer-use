@@ -48,7 +48,7 @@ node test-client.mjs       # MCP handshake, tools/list, observe, screenshot, act
 node test-actions.mjs      # click by element_index, then re-observe
 node test-multi.mjs        # multi-display: virtual screenshot, second-monitor move/click/scroll/drag_handle, clipboard, secondary actions
 node test-select-text.mjs  # live Notepad selection: TextPattern ranges, fallback modes, clipboard verification
-node test-paste.mjs        # live Notepad paste: multiline/unicode text, clipboard restore, activation from background
+node test-paste.mjs        # Notepad paste/typing, drag, stale screenshots, clipboard restore, background activation
 node test-edge-cases.mjs   # already-foreground activation, minimized recovery, maximize/restore bounds, owned modal dialog
 node test-overlay-auto.mjs # auto show, turn-end/cancel hide, idle fallback, manual override, window filtering
 powershell.exe -NoProfile -File .\test-overlay-render.ps1 # off-screen frame and pixel checks
@@ -70,4 +70,4 @@ node test-vlm.mjs          # screenshot -> local VLM (optional; needs a local mo
 - The Kilo plugin signals turn completion/cancellation through a per-process local file under the temp directory. Without the plugin, automatic overlay hiding uses an inactivity fallback (default 12 s, `KILO_CU_OVERLAY_IDLE_MS`). The helper requests screenshot exclusion with `WDA_EXCLUDEFROMCAPTURE` on supported Windows versions. Capture behavior depends on Windows and the recording method.
 - Screenshots use `CopyFromScreen` (not Windows.Graphics.Capture), so secure-desktop / RDP content is not captured.
 - Owned modal dialogs appear as a `ControlType.Window` descendant in the owner's UIA tree rather than a separate `list_windows` entry; target the owner window and its child indexes.
-- Input to higher-integrity/elevated windows is subject to Windows UIPI and may be ignored; run the target app at the same (non-elevated) integrity level.
+- Input to higher-integrity/elevated or UIAccess windows is blocked explicitly with `WINDOWS_ELEVATED_TARGET_BLOCKED`; run Kilo as administrator to control those targets.

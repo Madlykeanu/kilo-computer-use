@@ -54,7 +54,10 @@ let originalClipboard = null;
 let exitCode = 0;
 const sentinel = `CU_PASTE_SENTINEL_${randomUUID()}`;
 const pasteText = `Line one "quoted" \\ slash\nLine two\tTabbed\n\n😀 ünïcode — end`;
+const paragraphText = "Computer-use MCP smoke test run on 2026-12-30. This paragraph was typed by the agent into a fresh Notepad tab, saved to a known path under the Temp folder, then reopened to confirm the saved bytes match.";
 const pasteText2 = `Activated paste line 1\nline 2 😀 "quoted"`;
+const unicodeClipboardText = "Hello 世界 🚀 Gamma café";
+const shortUnicodeText = "世界 🚀 café";
 
 const waitWindow = async (title, cls) => {
   for (let i = 0; i < 100; i++) {
@@ -83,6 +86,11 @@ const readClipboard = async (waitFor = null) => {
   }
   return last;
 };
+const readClipboardExternal = () => {
+  const script = "Add-Type -AssemblyName System.Windows.Forms; [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([System.Windows.Forms.Clipboard]::GetText()))";
+  const enc = execFileSync("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { encoding: "utf8" }).trim();
+  return enc ? Buffer.from(enc, "base64").toString("utf8") : "";
+};
 const focusDocument = async (win) => {
   for (let i = 0; i < 4; i++) {
     const idx = await observeEdit(win);
@@ -109,11 +117,30 @@ try {
   console.log("sentinel read ->", JSON.stringify(sc));
   assert(!sw.result?.isError, `sentinel write failed: ${textOf(sw)}`);
   assert(sc === sentinel, `sentinel was not written (read ${JSON.stringify(sc)})`);
+  const unicodeWrite = await call("clipboard_write", { text: unicodeClipboardText });
+  assert(!unicodeWrite.result?.isError, `Unicode clipboard_write failed: ${textOf(unicodeWrite)}`);
+  assert(await readClipboard(unicodeClipboardText) === unicodeClipboardText, "Unicode clipboard did not round-trip through MCP");
+  const externalUnicode = readClipboardExternal();
+  console.log("external Unicode clipboard:", JSON.stringify(externalUnicode));
+  assert(externalUnicode === unicodeClipboardText, `Windows clipboard landed ${JSON.stringify(externalUnicode)}, expected ${JSON.stringify(unicodeClipboardText)}`);
+  await call("clipboard_write", { text: sentinel });
+  assert(readClipboardExternal() === sentinel, "could not restore ASCII sentinel after Unicode clipboard check");
 
   spawn("notepad.exe", [fileT], { stdio: "ignore", detached: true }).unref();
   targetWin = await waitWindow(baseT, "Notepad");
   assert(targetWin, "target Notepad window did not appear");
   console.log("target:", targetWin.id, baseT);
+  const captured = await call("get_window_state", { window_id: targetWin.id, include_text: false, include_screenshot: true });
+  assert(!captured.result?.isError, `screenshot capture failed: ${textOf(captured)}`);
+  const staleShotId = textOf(captured).match(/Screenshot: id=(screenshot-[^\s]+)/)?.[1];
+  assert(staleShotId, `screenshot id missing: ${textOf(captured)}`);
+  const dragged = await call("drag", { window_id: targetWin.id, screenshotId: staleShotId, from_x: 100, from_y: 100, to_x: 120, to_y: 120 });
+  assert(!dragged.result?.isError, `window-relative drag failed: ${textOf(dragged)}`);
+  const textOnly = await call("get_window_state", { window_id: targetWin.id, include_text: true, include_screenshot: false });
+  assert(!textOnly.result?.isError, `text-only observation failed: ${textOf(textOnly)}`);
+  assert(!textOf(textOnly).includes("Screenshot: id="), "text-only observation retained a stale screenshot");
+  const staleMove = await call("move", { x: 0, y: 0, screenshotId: staleShotId });
+  assert(staleMove.result?.isError && textOf(staleMove).includes("unknown screenshotId"), `stale screenshot remained usable: ${textOf(staleMove)}`);
   await focusDocument(targetWin);
   const editT = await observeEdit(targetWin);
   const setT = await call("set_value", { window_id: targetWin.id, element_index: editT, value: "" });
@@ -129,6 +156,37 @@ try {
   console.log("document after paste 1:", JSON.stringify(landed1));
   assert(clipAfter1 === sentinel, `paste 1 did not restore clipboard sentinel immediately (got ${JSON.stringify(clipAfter1)})`);
   assert(landed1 === norm(pasteText), `paste 1 landed ${JSON.stringify(landed1)}, expected ${JSON.stringify(norm(pasteText))}`);
+
+  await focusDocument(targetWin);
+  const editParagraph = await observeEdit(targetWin);
+  const clearParagraph = await call("set_value", { window_id: targetWin.id, element_index: editParagraph, value: "" });
+  assert(!clearParagraph.result?.isError, `paragraph clear failed: ${textOf(clearParagraph)}`);
+  const typedParagraph = await call("type_text", { window_id: targetWin.id, text: paragraphText });
+  assert(!typedParagraph.result?.isError, `paragraph type_text failed: ${textOf(typedParagraph)}`);
+  const landedParagraph = norm(readDocumentValue(baseT) ?? "");
+  console.log("document after paragraph type_text:", JSON.stringify(landedParagraph));
+  assert(landedParagraph === paragraphText, `paragraph type_text landed ${JSON.stringify(landedParagraph)}, expected ${JSON.stringify(paragraphText)}`);
+
+  await focusDocument(targetWin);
+  const editType = await observeEdit(targetWin);
+  const clearType = await call("set_value", { window_id: targetWin.id, element_index: editType, value: "" });
+  assert(!clearType.result?.isError, `type_text clear failed: ${textOf(clearType)}`);
+  const typed = await call("type_text", { window_id: targetWin.id, text: pasteText });
+  console.log("multiline type_text ->", textOf(typed));
+  assert(!typed.result?.isError, `multiline type_text failed: ${textOf(typed)}`);
+  const landedType = norm(readDocumentValue(baseT) ?? "");
+  console.log("document after multiline type_text:", JSON.stringify(landedType));
+  assert(landedType === norm(pasteText), `multiline type_text landed ${JSON.stringify(landedType)}, expected ${JSON.stringify(norm(pasteText))}`);
+
+  await focusDocument(targetWin);
+  const editShortUnicode = await observeEdit(targetWin);
+  const clearShortUnicode = await call("set_value", { window_id: targetWin.id, element_index: editShortUnicode, value: "" });
+  assert(!clearShortUnicode.result?.isError, `short Unicode clear failed: ${textOf(clearShortUnicode)}`);
+  const typedShortUnicode = await call("type_text", { window_id: targetWin.id, text: shortUnicodeText });
+  assert(!typedShortUnicode.result?.isError, `short Unicode type_text failed: ${textOf(typedShortUnicode)}`);
+  const landedShortUnicode = norm(readDocumentValue(baseT) ?? "");
+  console.log("document after short Unicode type_text:", JSON.stringify(landedShortUnicode));
+  assert(landedShortUnicode === shortUnicodeText, `short Unicode type_text landed ${JSON.stringify(landedShortUnicode)}, expected ${JSON.stringify(shortUnicodeText)}`);
 
   await focusDocument(targetWin);
   const editT2 = await observeEdit(targetWin);

@@ -84,6 +84,17 @@ if (windowId) {
   const ov2 = await request("tools/call", { name: "hide_overlay", arguments: {} });
   console.log("hide_overlay ->", ov2.result.content[0].text);
 }
+// Packaged-app launchers can succeed without owning the resulting window.
+const calculatorWindow = (line) => line.includes("'Calculator'") && line.includes("class=ApplicationFrameWindow");
+const calculatorIds = (text) => new Set(text.split("\n").filter(calculatorWindow).map((line) => line.match(/id=([^\]]+)\]/)?.[1]).filter(Boolean));
+const calculatorsBefore = calculatorIds(lw.result.content[0].text);
+const launchedCalculator = await request("tools/call", { name: "launch_app", arguments: { app: "calc.exe" } });
+console.log("launch_app calc.exe ->", launchedCalculator.result?.content?.[0]?.text);
+if (launchedCalculator.result?.isError) throw new Error("Calculator launch failed");
+const windowsAfterCalculator = await request("tools/call", { name: "list_windows", arguments: {} });
+for (const id of calculatorIds(windowsAfterCalculator.result.content[0].text)) {
+  if (!calculatorsBefore.has(id)) await request("tools/call", { name: "press_key", arguments: { key: "alt+f4", window_id: id } });
+}
 console.log("DONE");
 child.kill();
 process.exit(0);

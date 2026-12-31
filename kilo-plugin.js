@@ -46,7 +46,7 @@ export const ComputerUseTurnLifecycle = async () => {
         log(event.type, event);
         return;
       }
-      if (event?.type === "session.turn.close" || event?.type === "session.deleted") {
+      if (event?.type === "session.turn.close" || event?.type === "session.idle" || event?.type === "session.deleted") {
         const wasActive = sessionID ? activeTurns.delete(sessionID) : false;
         log(event.type, event);
         if (wasActive && activeTurns.size === 0) signalTurnEnd("turn_end", event);

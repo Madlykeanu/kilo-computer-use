@@ -1,6 +1,6 @@
 // Automatic overlay lifecycle: auto-show on activity, turn-end/cancel hide,
 // idle fallback, manual suppression, explicit hide, and window filtering.
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,14 +88,37 @@ try {
   await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
   await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "other-b" } } });
   await call("list_windows");
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "tool_complete" } }) + "\n");
+  await sleep(100);
+  d = await diag();
+  check("request cancellation preserves active overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/end_turn", params: { requestId: 2, reason: "tool_complete" } }) + "\n");
+  await sleep(100);
+  d = await diag();
+  check("request end-turn preserves integrated overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
   await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "other-b", reason: "completed" } } });
   await sleep(IDLE + 800);
   d = await diag();
   check("unrelated turn close preserves active overlay", d.helper.overlay.showing === true && d.server.overlay.showing === true);
   check("integrated overlay has no idle fallback", d.server.overlay.pending_hide === false);
-  await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "computer-a", reason: "completed" } } });
+  await lifecycle.event({ event: { type: "session.idle", properties: { sessionID: "computer-a" } } });
   d = await waitForTurnEndHide();
-  check("turn close hides overlay immediately", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+  check("session idle hides overlay immediately", d.helper.overlay.showing === false && d.server.overlay.showing === false);
+
+  execFileSync("powershell.exe", ["-NoProfile", "-Command",
+    "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Esc { [DllImport(\"user32.dll\")] public static extern void keybd_event(byte v, byte s, uint f, UIntPtr e); }'; [Esc]::keybd_event(27,0,0,[UIntPtr]::Zero); [Esc]::keybd_event(27,0,2,[UIntPtr]::Zero)"
+  ]);
+  await sleep(100);
+  d = await diag();
+  check("physical Escape is latched before guarded input", d.helper.monitor.physicalEscape === true);
+  await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
+  const stopped = await call("press_key", { key: "escape" });
+  check("physical Escape stops guarded input", stopped.isError === true);
+  d = await diag();
+  check("physical Escape reaches server latch", d.server.stopped_by_escape === true);
+  await lifecycle.event({ event: { type: "session.turn.close", properties: { sessionID: "computer-a", reason: "interrupted" } } });
+  d = await waitForTurnEndHide();
+  check("turn close resets helper and server Escape latches", d.helper.monitor.physicalEscape === false && d.server.stopped_by_escape === false);
 
   await lifecycle.event({ event: { type: "session.turn.open", properties: { sessionID: "computer-a" } } });
   await call("list_windows");

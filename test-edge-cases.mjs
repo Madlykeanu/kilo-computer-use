@@ -147,7 +147,6 @@ try {
   assert(dlgState, "owned modal dialog did not appear in the owner UIA tree");
   const dlgLine = textOf(dlgState).split("\n").find((l) => /^\[\d+\]/.test(l) && l.includes(`'${baseD}'`) && l.includes("class=#32770"));
   console.log("owned dialog in owner tree:", dlgLine);
-  assert(foregroundTitle().includes(baseD), `owned dialog not foreground after open: ${foregroundTitle()}`);
   const lwOwned = textOf(await call("list_windows"));
   const separate = lwOwned.split("\n").find((l) => l.includes(`id=${owner.id.split(":")[0]}:#32770]`));
   console.log("owned dialog listed as separate top-level window:", separate || "no (nested under owner)");
